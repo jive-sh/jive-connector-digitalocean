@@ -1,6 +1,7 @@
 import { defineComponent } from "convex/server";
 import { v } from "convex/values";
 
+// Existing installations without an explicit mount name store their tables under this name.
 export default defineComponent("computeDigitalocean", {
   env: {
     // Seals each connection's credential. Unset, nothing connects and nothing is opened.

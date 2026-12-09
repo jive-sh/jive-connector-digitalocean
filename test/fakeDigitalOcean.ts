@@ -49,6 +49,7 @@ export const cloud = {
   tags: [] as Array<string>,
   /** The one refresh token DigitalOcean would take now. */
   refreshToken: REFRESH_TOKEN,
+  consentScopes: digitalOceanOAuth.scopes.join(" ") as string | undefined,
   shares: [] as Array<FakeShare>,
   revoked: [] as Array<string>,
   /** Part of a "METHOD path" whose calls are answered with an error. */
@@ -65,7 +66,7 @@ export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [
 
 export function resetCloud(): void {
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
-  Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
+  Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, consentScopes: digitalOceanOAuth.scopes.join(" "), shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
 
 const SIZES = [
@@ -170,7 +171,7 @@ async function oauth(request: Request, path: string): Promise<Response> {
   if (cloud.failing !== undefined && `${request.method} ${path}`.includes(cloud.failing)) return Response.json({ error: LEAK }, { status: 500 });
   const form = new URLSearchParams(await request.text());
   if (path === "/oauth/token") {
-    const tokens = { access_token: ACCESS_TOKEN, refresh_token: REFRESH_TOKEN, expires_in: 3600, token_type: "bearer" };
+    const tokens = { access_token: ACCESS_TOKEN, refresh_token: REFRESH_TOKEN, expires_in: 3600, token_type: "bearer", scope: cloud.consentScopes };
     if (form.get("grant_type") === "authorization_code") {
       const ok = form.get("client_id") === CLIENT_ID && form.get("redirect_uri") === REDIRECT_URI && form.get("code_verifier") === VERIFIER;
       if (ok && form.get("code") === CODE) return Response.json(tokens);

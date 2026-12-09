@@ -4,7 +4,12 @@ import { DigitalOceanSignIn, SignInFailed, type IDigitalOceanSignIn } from "./in
 
 export const DIGITALOCEAN_OAUTH_URL = "https://cloud.digitalocean.com/v1/oauth";
 
-const TokenReply = Schema.Struct({ access_token: Schema.String, refresh_token: Schema.String, expires_in: Schema.Number });
+const TokenReply = Schema.Struct({
+  access_token: Schema.String,
+  refresh_token: Schema.String,
+  expires_in: Schema.Number,
+  scope: Schema.optionalKey(Schema.String),
+});
 
 /** DigitalOcean's OAuth endpoints at `url`: its own, or a test's fake. */
 export const digitalOceanSignInLayer = (url: string) => Layer.effect(DigitalOceanSignIn, Effect.gen(function* () {
@@ -17,7 +22,12 @@ export const digitalOceanSignInLayer = (url: string) => Layer.effect(DigitalOcea
     const json = yield* pipe(response.json, Effect.mapError(() => new SignInFailed({ code: "malformed" })));
     const reply = yield* pipe(Schema.decodeUnknownEffect(TokenReply)(json), Effect.mapError(() => new SignInFailed({ code: "malformed" })));
     const now = yield* Clock.currentTimeMillis;
-    return { accessToken: reply.access_token, refreshToken: reply.refresh_token, expiresAt: now + reply.expires_in * 1000 };
+    return {
+      accessToken: reply.access_token,
+      refreshToken: reply.refresh_token,
+      expiresAt: now + reply.expires_in * 1000,
+      scopes: reply.scope?.split(/\s+/).filter(Boolean) ?? [],
+    };
   });
 
   const signIn: IDigitalOceanSignIn = {

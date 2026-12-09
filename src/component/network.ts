@@ -1,5 +1,5 @@
 import type { Infer } from "convex/values";
-import type { network } from "jive-abstract-connector-compute";
+import type { network } from "jive-abstract-resource-provider-compute";
 import type { FirewallRule } from "./digitalOceanApi/interface";
 
 export type NetworkPolicy = Infer<typeof network>;

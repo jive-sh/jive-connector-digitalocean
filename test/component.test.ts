@@ -3,8 +3,9 @@ import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { open, seal } from "jive-abstract-connector";
 import { digitalOceanOAuth } from "../src/oauth";
+import { credentialFor, OFFERED_TYPES } from "../src/component/credential";
 import schema from "../src/component/schema";
-import { ACCESS_TOKEN, CODE, LEAK, OTHER_CODE, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
+import { ACCESS_TOKEN, CODE, LEAK, OTHER_ACCESS_TOKEN, OTHER_CODE, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
 
 /** The component's own functions on an in-memory Convex: the gate in front of DigitalOcean's API, and that API's fake behind it. */
 
@@ -20,6 +21,8 @@ const ENVIRONMENT = ["CONNECTION_KEY", "WORKER_REPORT_URL", "DIGITALOCEAN_API_UR
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
 
 const ORGANIZATION = "org-acme";
+const WORKER = { provider: "compute", resourceType: "worker" };
+const VOLUME = { provider: "compute", resourceType: "volume" };
 const WORKFLOW = { holder: "workflow:decomp-compile", organization: ORGANIZATION };
 const RUN = { resourceType: "worker", instance: "*", permission: "run" };
 const MOUNT = { resourceType: "volume", instance: "decomp/compiler-cache", permission: "mount" };
@@ -62,7 +65,7 @@ beforeEach(async () => {
   process.env["DIGITALOCEAN_OAUTH_URL"] = `http://127.0.0.1:${server.port}/oauth`;
   t = convexTest(schema, modules);
   const blob = consent({});
-  const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob });
+  const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob, requested: OFFERED_TYPES });
   if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
   connection = answer.connection;
   cloud.writes = [];
@@ -80,9 +83,66 @@ describe("connecting", () => {
     expect(stored).not.toContain(REFRESH_TOKEN);
   });
 
+  test("refuses a scope mismatch, revokes the new token and leaves the saved connection alone", async () => {
+    const before = await query("connection:status", { connection, organization: ORGANIZATION });
+    const workerScopes = credentialFor({ requested: [WORKER] }).request.scopes.join(" ");
+    for (const scope of [workerScopes, `${workerScopes} billing:read`, undefined]) {
+      cloud.consentScopes = scope;
+      const requested = scope === workerScopes ? OFFERED_TYPES : [WORKER];
+      const answer = await action("connection:connect", {
+        organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested,
+      });
+      expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("granted different permissions") });
+    }
+    expect(cloud.revoked).toEqual(Array(3).fill(OTHER_ACCESS_TOKEN));
+    expect(await query("connection:status", { connection, organization: ORGANIZATION })).toEqual(before);
+  });
+
+  test("reports a failed revocation without saving the mismatched credential", async () => {
+    const before = await query("connection:status", { connection, organization: ORGANIZATION });
+    cloud.consentScopes = "";
+    cloud.failing = "POST /oauth/revoke";
+    const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: [WORKER] });
+    expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("could not end the sign-in") });
+    expect(await query("connection:status", { connection, organization: ORGANIZATION })).toEqual(before);
+  });
+
+  test("revokes the new token if team verification fails and preserves the saved connection", async () => {
+    const before = await query("connection:status", { connection, organization: ORGANIZATION });
+    cloud.failing = "GET /v2/account";
+    const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES });
+    expect(answer.status).toBe("refused");
+    expect(cloud.revoked).toEqual([OTHER_ACCESS_TOKEN]);
+    expect(await query("connection:status", { connection, organization: ORGANIZATION })).toEqual(before);
+  });
+
+  test("the shared request names the volume being dropped, then the replacement stores only worker access", async () => {
+    const requested = [WORKER];
+    const replacing = { connection, organization: ORGANIZATION };
+    await allow([RUN, MOUNT, ADMINISTER_VOLUMES]);
+    const offers: ReadonlyArray<{ readonly resourceType: string; readonly label: string }> = await query("connection:offers", {});
+    const volume = offers.find(({ resourceType }) => resourceType === VOLUME.resourceType);
+    expect(volume?.label).toBeTruthy();
+    const { request, warning } = credentialFor({ requested });
+    expect(await query("connection:request", { requested, replacing })).toEqual({
+      status: "ready", request: { scopes: request.scopes, parameters: {} },
+      warning: `${warning} If you replace this sign-in, you’ll lose access to ${volume?.label}.`,
+    });
+    expect(await query("connection:request", { requested: [], replacing })).toMatchObject({ status: "refused" });
+    cloud.consentScopes = request.scopes.join(" ");
+    expect(await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested }))
+      .toMatchObject({ status: "connected", connection });
+    expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, resources: requested }]);
+    cloud.failing = "GET /v2/nfs";
+    expect(await create({ volumes: [{ volume: MOUNT.instance, path: "/cache" }] })).toMatchObject({
+      status: "refused", reason: expect.stringContaining("isn't enabled on this connection"),
+    });
+    expect(cloud.droplets).toEqual([]);
+  });
+
   test("a code DigitalOcean refuses connects nothing, and its words don't come back", async () => {
     const blob = consent({ code: "stolen" });
-    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob });
+    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob, requested: OFFERED_TYPES });
     expect(answer).toMatchObject({ status: "refused" });
     expect(JSON.stringify(answer)).not.toContain(LEAK);
   });
@@ -93,7 +153,7 @@ describe("connecting", () => {
     { name: "a region outside the declared choices", changes: { inputs: { region: "sfo2" } } },
     { name: "no inputs", changes: { inputs: undefined } },
   ] satisfies ReadonlyArray<{ name: string; changes: Parameters<typeof consent>[0] }>)("$name connects nothing", async ({ changes }) => {
-    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent(changes) });
+    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent(changes), requested: OFFERED_TYPES });
     expect(answer).toMatchObject({ status: "refused" });
   });
 
@@ -119,12 +179,12 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
     const blob = JSON.stringify({ accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN, expiresAt, clientId: digitalOceanOAuth.clientId, region: "atl1" });
     const sealed = await seal(process.env["CONNECTION_KEY"], blob, binding);
     if (typeof sealed === "string") throw new Error(sealed);
-    const stored = await t.mutation(makeFunctionReference<"mutation">("connection:store"), {
+    const stored = await t.run((ctx) => ctx.db.insert("connections", {
       organization: LEGACY_ORGANIZATION, system: "digitalocean", account: { id: "team-uuid", name: "DigitalOcean team Acme" }, reach: ["decomp"],
-      sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt, refreshable: true,
-    });
-    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: stored.connection, organization: LEGACY_ORGANIZATION, holder: WORKFLOW.holder, grants: [RUN] });
-    return stored.connection;
+      sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt, refreshable: true, connectedAt: Date.now(), refreshLockedUntil: 0,
+    }));
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: stored, organization: LEGACY_ORGANIZATION, holder: WORKFLOW.holder, grants: [RUN] });
+    return stored;
   };
   const legacyCaller = { holder: WORKFLOW.holder, organization: LEGACY_ORGANIZATION };
   const sealedBlob = async (id: string) => {
@@ -169,7 +229,7 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
 describe("several DigitalOcean teams in one organization", () => {
   /** Connects the organization's second team, and lets the workflow run workers through it too. */
   const connectOtherTeam = async (): Promise<string> => {
-    const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }) });
+    const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES });
     if (answer.status !== "connected") throw new Error(JSON.stringify(answer));
     await t.mutation(makeFunctionReference<"mutation">("connection:allow"), { connection: answer.connection, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: [RUN, { resourceType: "worker", instance: "*", permission: "administer" }] });
     return answer.connection;

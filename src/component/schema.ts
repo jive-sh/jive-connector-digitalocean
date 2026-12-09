@@ -1,7 +1,7 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import { connectionTables } from "jive-abstract-connector";
-import { workerState } from "jive-abstract-connector-compute";
+import { workerState } from "jive-abstract-resource-provider-compute";
 
 // The component's own tables; an installing app can't read them, and a credential is stored only sealed.
 export default defineSchema({

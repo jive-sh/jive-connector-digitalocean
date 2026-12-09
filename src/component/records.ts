@@ -1,6 +1,6 @@
 import { makeFunctionReference } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { workerState } from "jive-abstract-connector-compute";
+import { workerState } from "jive-abstract-resource-provider-compute";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 

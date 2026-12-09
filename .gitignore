@@ -6,3 +6,5 @@ package.schema.json
 .convex
 .env.local
 example/convex/_generated
+# Agents' working files: drafts, a scratch HOME for test runs, the commit message
+.scratch

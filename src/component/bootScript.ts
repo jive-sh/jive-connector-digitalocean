@@ -114,7 +114,7 @@ export function bootScript(input: BootScriptInput): string {
     `docker volume create --driver local --opt type=nfs4 --opt ${shellQuote(`o=addr=${volume.host},nfsvers=4.1,rw`)} --opt ${shellQuote(`device=:${volume.exportPath}`)} jive-volume-${index} > /dev/null || fail 'a volume could not be mounted'`);
   const script = [
     "#!/bin/bash",
-    "# Written by jive-connector-compute-digitalocean: runs one task, reports it, and the connector then removes this droplet.",
+    "# Written by jive-connector-digitalocean: runs one task, reports it, and the connector then removes this droplet.",
     "set -u",
     "mkdir -p /run/jive && chmod 700 /run/jive",
     `WORKER=${shellQuote(input.workerId)}`,

@@ -2,7 +2,7 @@ import { Context, Data, type Effect } from "effect";
 
 /** Signing in failed. `code` is one of the connector's `refusals`; the words never hold a token or DigitalOcean's reply. */
 export class SignInFailed extends Data.TaggedError("SignInFailed")<{
-  readonly code: "refused" | "unreachable" | "malformed";
+  readonly code: "refused" | "unreachable" | "malformed" | "scopeMismatch" | "scopeMismatchNotRevoked" | "teamLookupNotRevoked";
 }> {}
 
 /** What DigitalOcean issues: an access token for an hour (a public client's) and a refresh token it takes once. */
@@ -11,6 +11,7 @@ export interface DigitalOceanTokens {
   readonly refreshToken: string;
   /** Milliseconds since the epoch. */
   readonly expiresAt: number;
+  readonly scopes: ReadonlyArray<string>;
 }
 
 /**

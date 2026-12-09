@@ -1,3 +1,5 @@
+import { OFFERED_TYPES, credentialFor } from "./component/credential";
+
 /**
  * What the Jive server needs to send a person to DigitalOcean's consent page. The server adds the state, its own
  * callback as the redirect, and the S256 challenge of a verifier it keeps; the component exchanges the code.
@@ -9,13 +11,6 @@
 export const digitalOceanOAuth = {
   authorizationEndpoint: "https://cloud.digitalocean.com/v1/oauth/authorize",
   clientId: "9da6ec3dc9385ba5c6491f27048576d4bc1af3a774e4248dc5da809e038f5542",
-  /** What the connection needs DigitalOcean to allow, and nothing else: no billing, DNS, Spaces, databases or snapshots. */
-  scopes: [
-    "account:read",
-    "droplet:create", "droplet:read", "droplet:delete",
-    "firewall:create", "firewall:read", "firewall:update", "firewall:delete",
-    "tag:create", "tag:read", "tag:delete",
-    "nfs:create", "nfs:read", "nfs:update", "nfs:delete",
-    "regions:read", "sizes:read", "image:read", "actions:read", "vpc:read",
-  ],
+  /** The union for an app requesting both types. Other selections use the scopes from `connection:request`. */
+  scopes: credentialFor({ requested: OFFERED_TYPES }).request.scopes,
 } as const satisfies { readonly authorizationEndpoint: string; readonly clientId: string; readonly scopes: ReadonlyArray<string> };

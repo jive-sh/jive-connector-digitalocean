@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { defineConnector } from "jive-abstract-connector";
-import { compute } from "jive-abstract-connector-compute";
+import { compute } from "jive-abstract-resource-provider-compute";
 import type { SealedCredential } from "./credential";
 import { DIGITALOCEAN_API_URL } from "./digitalOceanApi/impl";
 import { DIGITALOCEAN_OAUTH_URL } from "./signIn/impl";

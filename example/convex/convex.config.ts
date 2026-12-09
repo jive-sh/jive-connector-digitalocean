@@ -1,6 +1,6 @@
 import { defineApp } from "convex/server";
 import { v } from "convex/values";
-import computeDigitalocean from "jive-connector-compute-digitalocean/convex.config.js";
+import computeDigitalocean from "jive-connector-digitalocean/convex.config.js";
 
 const app = defineApp({
   env: {

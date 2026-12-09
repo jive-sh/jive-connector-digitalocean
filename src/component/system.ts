@@ -3,10 +3,10 @@ import type { Infer } from "convex/values";
 import { Effect, Option, Result, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import type { ConnectorSystem, SystemCtx, SystemFailure } from "jive-abstract-connector";
-import { compute } from "jive-abstract-connector-compute";
+import { compute } from "jive-abstract-resource-provider-compute";
 import type { Doc } from "./_generated/dataModel";
 import { bootScript, refusalOfContainer, type MountedVolume } from "./bootScript";
-import { blobOfCredential, consentOfBlob, credentialOfBlob, type DigitalOceanCredential, type SealedCredential } from "./credential";
+import { blobOfCredential, consentOfBlob, credentialFor, credentialOfBlob, OFFERED_TYPES, resourcesCoveredBy, type DigitalOceanCredential, type SealedCredential } from "./credential";
 import { DigitalOceanApi, DigitalOceanRequestFailed, type Share } from "./digitalOceanApi/interface";
 import { digitalOceanApiLayer } from "./digitalOceanApi/impl";
 import { firewallRules, refusalOfPolicy } from "./network";
@@ -146,8 +146,7 @@ function* mountedVolumes(input: { readonly ctx: SystemCtx; readonly credential: 
   // The grant is checked on the connection whose token this is: the one connected as this team.
   const found = (yield* run(() => ctx.runQuery(connectionsOf, { organization: caller.organization }))).find(({ account }) => account.id === credential.account);
   if (found === undefined) return refused("the organization has no compute connection for this DigitalOcean team");
-  const shares = yield* api.shares({ token, region: Option.none() });
-  const volumes: Array<MountedVolume & { readonly share: Share }> = [];
+  const authorizedMounts: Array<{ readonly id: string; readonly volume: string; readonly path: string }> = [];
   for (const { volume, path } of spec.volumes) {
     const parsed = compute.resourceTypes.volume.id.parse(volume);
     if (parsed === null) return refused(`"${volume}" is no volume id`);
@@ -155,7 +154,12 @@ function* mountedVolumes(input: { readonly ctx: SystemCtx; readonly credential: 
       connection: found.connection, caller, grant: { resourceType: "volume", instance: parsed.id, permission: "mount" }, names: "resource", reach: parsed.reach,
     }));
     if (allowed.status !== "allowed") return refused(`${caller.holder} may not mount ${volume}${allowed.reason === undefined ? "" : `: ${allowed.reason}`}`);
-    const share = shares.find(({ name }) => name === shareName(parsed.id));
+    authorizedMounts.push({ id: parsed.id, volume, path });
+  }
+  const shares = yield* api.shares({ token, region: Option.none() });
+  const volumes: Array<MountedVolume & { readonly share: Share }> = [];
+  for (const { id, volume, path } of authorizedMounts) {
+    const share = shares.find(({ name }) => name === shareName(id));
     if (share === undefined || share.status !== "ACTIVE" || share.host === null || share.mountPath === null) return refused(`the volume ${volume} isn't ready`);
     volumes.push({ host: share.host, exportPath: share.mountPath, containerPath: path, share });
   }
@@ -247,28 +251,53 @@ export function digitalOceanSystem(input: {
     Effect.provide(digitalOceanSignInLayer(input.oauthUrl())),
     Effect.provide(FetchHttpClient.layer),
   ));
-  const credentialOf = (credential: SealedCredential, tokens: { readonly accessToken: string; readonly refreshToken: string; readonly expiresAt: number }) => ({
-    blob: blobOfCredential({ ...credential, ...tokens }), expiresAt: tokens.expiresAt, refreshable: true,
+  const credentialOf = (credential: SealedCredential) => ({
+    blob: blobOfCredential(credential), expiresAt: credential.expiresAt, refreshable: true,
   });
   return {
     system: digitalOceanIdentity.system,
+    // The previous fixed sign-in asked for all API permissions the two resource types exercise.
+    legacyResources: OFFERED_TYPES,
+    credentialFor: (input) => {
+      const { request, warning } = credentialFor(input);
+      return { request: { scopes: [...request.scopes], parameters: {} }, warning };
+    },
     refusals: {
       refused: "DigitalOcean refused the sign-in",
       unreachable: "DigitalOcean's sign-in couldn't be reached",
       malformed: "DigitalOcean answered the sign-in with something Jive can't read",
+      teamLookupNotRevoked: "DigitalOcean could not verify the team or end the new sign-in.",
+      scopeMismatch: "DigitalOcean granted different permissions than requested. Start a new sign-in and approve the requested permissions.",
+      scopeMismatchNotRevoked: "DigitalOcean granted different permissions than requested and could not end the sign-in.",
     },
     // The gate turns a throw here into fixed words, so nothing of the blob gets out.
     tokenOf: (blob) => Option.getOrThrowWith(credentialOfBlob(blob), () => new Error("not a credential this connector stored")),
     secretsOf: ({ accessToken, refreshToken }) => [accessToken, refreshToken],
-    exchange: ({ blob }) => withApi(function* () {
+    exchange: ({ blob, requested }) => withApi(function* () {
       const consent = consentOfBlob(blob);
       if (Option.isNone(consent)) return yield* Effect.fail(new SignInFailed({ code: "malformed" }));
       const { code, verifier, redirectUri, inputs: { region } } = consent.value;
       const { clientId } = digitalOceanOAuth;
-      const tokens = yield* (yield* DigitalOceanSignIn).exchangeCode({ clientId, redirectUri, code, codeVerifier: verifier });
-      const account = yield* (yield* DigitalOceanApi).account(tokens.accessToken);
-      const credential = { ...tokens, clientId, account: account.teamId, region };
-      return { credential: credentialOf(credential, tokens), account: { id: account.teamId, name: `DigitalOcean team ${account.teamName}` } };
+      const signIn = yield* DigitalOceanSignIn;
+      const tokens = yield* signIn.exchangeCode({ clientId, redirectUri, code, codeVerifier: verifier });
+      const granted = new Set(tokens.scopes);
+      const { request: { scopes } } = credentialFor({ requested });
+      // Extra permissions also change the warning the person approved.
+      if (granted.size !== scopes.length || scopes.some((scope) => !granted.has(scope))) {
+        yield* pipe(signIn.revoke({ accessToken: tokens.accessToken }),
+          Effect.mapError(() => new SignInFailed({ code: "scopeMismatchNotRevoked" })));
+        return yield* Effect.fail(new SignInFailed({ code: "scopeMismatch" }));
+      }
+      const api = yield* DigitalOceanApi;
+      const account = yield* pipe(Effect.gen(() => api.account(tokens.accessToken)),
+        Effect.tapError(() => pipe(signIn.revoke({ accessToken: tokens.accessToken }),
+          Effect.mapError(() => new SignInFailed({ code: "teamLookupNotRevoked" })))));
+      const credential = { clientId, account: account.teamId, region, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresAt: tokens.expiresAt };
+      return {
+        credential: credentialOf(credential),
+        account: { id: account.teamId, name: `DigitalOcean team ${account.teamName}` },
+        covers: resourcesCoveredBy(granted),
+      };
     }),
     end: ({ token }) => withApi(function* () {
       yield* (yield* DigitalOceanSignIn).revoke({ accessToken: token.accessToken });
@@ -280,9 +309,9 @@ export function digitalOceanSystem(input: {
       // A credential sealed by 0.2.0 has no team id: the refreshed token learns it, and it is sealed in from now on. If
       // that lookup fails, the rotated tokens are sealed anyway (the old refresh token no longer works), and the next
       // worker call learns the team.
-      const renewed = { ...credential.value, ...tokens };
+      const renewed = { ...credential.value, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, expiresAt: tokens.expiresAt };
       const withTeam = yield* pipe(Effect.gen(() => teamOf(renewed)), Effect.orElseSucceed(() => renewed));
-      return credentialOf(withTeam, tokens);
+      return credentialOf(withTeam);
     }),
     // A task's machine gets nothing of the account: its one-time report secret is all it holds.
     issue: () => Effect.succeed({ status: "unavailable" as const, reason: "a compute connection makes no credential for a job" }),

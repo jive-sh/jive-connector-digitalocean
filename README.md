@@ -149,7 +149,7 @@ An organization server built on jive-abstract-organization's `installConnectors`
 
 | File | Before | After |
 | --- | --- | --- |
-| `package.json` | `"jive-connector-compute-digitalocean": "0.4.0"` | `"jive-connector-digitalocean": "0.1.1"` |
+| `package.json` | `"jive-connector-compute-digitalocean": "0.4.0"` | `"jive-connector-digitalocean": "0.1.2"` |
 | `convex/convex.config.ts` | `import computeDigitalOcean from "jive-connector-compute-digitalocean/convex.config.js"` | `import computeDigitalOcean from "jive-connector-digitalocean/convex.config.js"` |
 | `convex/installed.ts` | `import { digitalOceanIdentity } from "jive-connector-compute-digitalocean"` | `import { digitalOceanIdentity } from "jive-connector-digitalocean"` |
 

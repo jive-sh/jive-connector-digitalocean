@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-digitalocean",
   "description": "The Jive connector for DigitalOcean, one sign-in for each DigitalOcean team. It provides compute: each worker runs its task on a droplet of its own, behind a Cloud Firewall and Docker isolation of the kind its step allows, mounts network file shares as volumes, reports its result once, and is always removed afterwards.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "effect": "4.2.0",
-    "jive-abstract-connector": "0.10.0",
+    "jive-abstract-connector": "0.10.1",
     "jive-abstract-resource-provider-compute": "0.1.0"
   },
   "peerDependencies": {

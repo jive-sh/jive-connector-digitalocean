@@ -7,6 +7,15 @@ import { workerState } from "jive-abstract-resource-provider-compute";
 export default defineSchema({
   ...connectionTables,
 
+  freshShares: defineTable({
+    organization: v.string(),
+    connection: v.string(),
+    holder: v.string(),
+    filesystem: v.string(),
+    shareId: v.string(),
+    region: v.string(),
+  }).index("by_share", ["shareId"]),
+
   /**
    * Every worker this component started: the one record of its machine and its result, written before anything is
    * created at DigitalOcean, so no droplet it makes is ever without one.

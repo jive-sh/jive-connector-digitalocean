@@ -16,6 +16,7 @@ import { digitalOceanIdentity } from "../identity";
 import { digitalOceanOAuth } from "../oauth";
 import { sha256Hex } from "./hashing";
 import { cheapestSize } from "./sizes";
+import { scopedCompute } from "./scopedCompute";
 import { DEADLINE_GRACE_MS, hasEnded, poolScope, belongsToPool, dropletName, hasScopeTags, matchesMachine, organizationTag, workerScope, type WorkerScope } from "./workerScope";
 export { organizationTag } from "./workerScope";
 
@@ -42,6 +43,14 @@ interface Refusal {
 }
 const refused = (reason: string): Refusal => ({ status: "refused", reason });
 
+type FreshShareReceipt = {
+  readonly organization: string;
+  readonly connection: string;
+  readonly holder: string;
+  readonly filesystem: string;
+  readonly shareId: string;
+};
+
 const records = {
   ofTag: makeFunctionReference<"query", { tag: string }, Doc<"workers"> | null>("records:ofTag"),
   find: makeFunctionReference<"query", { organization: string; worker: string }, Doc<"workers"> | null>("records:find"),
@@ -55,6 +64,8 @@ const records = {
   running: makeFunctionReference<"mutation", { tag: string }, null>("records:running"),
   machineRemoved: makeFunctionReference<"mutation", { tag: string; now: number; dropletId: number | null; firewallId: string | null }, null>("records:machineRemoved"),
   outputText: makeFunctionReference<"action", { output: string }, string | null>("records:outputText"),
+  recordFreshShare: makeFunctionReference<"mutation", FreshShareReceipt & { region: string }, boolean>("records:recordFreshShare"),
+  recordedFreshShare: makeFunctionReference<"query", FreshShareReceipt, string | null>("records:recordedFreshShare"),
 };
 const authorized = makeFunctionReference<"query", Record<string, unknown>,
   Refusal | { status: "allowed"; immutableIds: string[] | null }>("connection:authorized");
@@ -333,7 +344,7 @@ export function digitalOceanSystem(input: {
   /** Where a worker's droplet posts its result: the installing app's route to `reports:report`. */
   readonly reportUrl: () => Option.Option<string>;
   readonly scopedPool: () => Option.Option<string>;
-}): ConnectorSystem<readonly [typeof compute], SealedCredential> & {
+}): ConnectorSystem<readonly [typeof scopedCompute], SealedCredential> & {
   removeStoredWorker(input: { ctx: SystemCtx; token: SealedCredential; record: Doc<"workers"> }): Effect.Effect<null, SystemFailure>;
 } {
   const withApi = <A>(body: () => Effect.fn.Return<A, DigitalOceanRequestFailed | SignInFailed, DigitalOceanApi | DigitalOceanSignIn>): Effect.Effect<A, SystemFailure> => Effect.suspend(() => pipe(
@@ -350,6 +361,30 @@ export function digitalOceanSystem(input: {
     blob: blobOfCredential(credential), expiresAt: credential.expiresAt, refreshable: true,
   });
   type Call = SystemCall<SealedCredential>;
+  type ShareTarget = Call & { readonly id: string; readonly shareId: string; readonly parts: Readonly<Record<string, string>> };
+  const receiptFor = ({ caller, connection, id, shareId }: Pick<ShareTarget, "caller" | "connection" | "id" | "shareId">): FreshShareReceipt =>
+    ({ organization: caller.organization, connection, holder: caller.holder, filesystem: id, shareId });
+  function* exactShare({ ctx, token, id, parts, shareId, caller, connection, immutableIds }: ShareTarget): Effect.fn.Return<
+    Refusal | { readonly status: "missing" } | {
+      readonly share: Share;
+      readonly target: { readonly token: string; readonly id: string; readonly region: string };
+    }, DigitalOceanRequestFailed, DigitalOceanApi
+  > {
+    const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: parts["pool"]! });
+    if (Option.isNone(maybeScope)) return refused("an exact filesystem operation requires the configured worker pool");
+    if (immutableIds !== null && !immutableIds.includes(shareId)) return refused("the share does not match the filesystem grant");
+    const region = yield* run(() => ctx.runQuery(records.recordedFreshShare, receiptFor({ caller, connection, id, shareId })));
+    if (region === null) return refused("this caller did not create the share through this connection");
+    const api = yield* DigitalOceanApi;
+    const target = { token: token.accessToken, id: shareId, region };
+    const found = yield* api.getShare(target);
+    if (Option.isNone(found) || found.value.status === "DELETED") return { status: "missing" as const };
+    const share = found.value;
+    if (share.id !== shareId || share.name !== shareName(id) || share.region !== region) {
+      return refused("DigitalOcean did not return the recorded share identity");
+    }
+    return { share, target };
+  }
   const create = ({ ctx, connection, caller, token, spec, boundPool }: Call & { readonly spec: WorkerSpec; readonly boundPool?: string }) =>
     withApi(function* () {
       const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: spec.pool });
@@ -452,6 +487,20 @@ export function digitalOceanSystem(input: {
     issue: () => Effect.succeed({ status: "unavailable" as const, reason: "a compute connection makes no credential for a job" }),
     resources: {
       worker: {
+        getPlacement: ({ ctx, connection, caller, token, id: pool, worker }) => withApi(function* () {
+          const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool });
+          if (Option.isNone(maybeScope)) return refused("worker placement requires the configured worker pool");
+          const credential = yield* teamOf(token);
+          const record = yield* findWorker({ ctx, connection, caller, credential, worker, boundPool: pool });
+          if (record === null || "status" in record || record.dropletId === null || record.machineRemovedAt !== null) return { status: "missing" as const };
+          const found = yield* (yield* DigitalOceanApi).getDroplet({ token: credential.accessToken, id: record.dropletId });
+          if (Option.isNone(found)) return { status: "missing" as const };
+          const droplet = found.value;
+          if (!matchesMachine({ scope: maybeScope.value, record, droplets: [droplet], firewalls: [] }) || !droplet.vpcId) {
+            return refused("DigitalOcean did not return the recorded worker's identity and VPC");
+          }
+          return { status: "found" as const, dropletId: droplet.id, region: droplet.region, vpcId: droplet.vpcId };
+        }),
         create,
         createBound: (call) => create({ ...call, boundPool: call.id }),
         get: (call) => get({ ...call, worker: call.id, pool: call.parts["pool"]! }),
@@ -473,6 +522,43 @@ export function digitalOceanSystem(input: {
         update: () => Effect.succeed(refused("a worker's machine is never changed while it runs; start another worker")),
       },
       filesystem: {
+        createFresh: ({ ctx, connection, caller, token, immutableIds, id, parts, region, sizeGib }) => withApi(function* () {
+          const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: parts["pool"]! });
+          if (Option.isNone(maybeScope)) return refused("fresh filesystem creation requires the configured worker pool");
+          if (immutableIds !== null) return refused("a new filesystem requires an administer grant which does not pin an existing share");
+          if (!(Number.isInteger(sizeGib) && sizeGib >= MIN_SHARE_GIB)) return refused(`a DigitalOcean share is at least ${MIN_SHARE_GIB} GiB`);
+          const api = yield* DigitalOceanApi;
+          const accessToken = token.accessToken;
+          const vpc = yield* api.defaultVpc({ token: accessToken, region });
+          if (Option.isNone(vpc)) return refused(`${region} has no default VPC network yet, so no share can be made there`);
+          // The POST is the uniqueness check. A name match from a list or an ambiguous POST never yields a receipt.
+          const name = shareName(id);
+          const share = yield* api.createShare({ token: accessToken, name, region, sizeGib, vpcIds: [vpc.value], fresh: true });
+          if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(share.id) || share.name !== name || share.region !== region) {
+            return refused("DigitalOcean did not return a new share with the requested identity");
+          }
+          const recorded = yield* run(() => ctx.runMutation(records.recordFreshShare, { ...receiptFor({ caller, connection, id, shareId: share.id }), region }));
+          if (!recorded) return refused("the returned share already has a creation record");
+          return { status: "created" as const, shareId: share.id, region };
+        }),
+        getExact: (input) => withApi(function* () {
+          const found = yield* exactShare(input);
+          if ("status" in found) return found;
+          const { share } = found;
+          const ready = share.status === "ACTIVE" && share.host !== null && share.mountPath !== null && share.vpcIds.length > 0;
+          return { status: "found" as const, shareId: share.id, region: share.region, vpcIds: [...share.vpcIds], ready };
+        }),
+        removeExact: (input) => withApi(function* () {
+          const found = yield* exactShare(input);
+          if ("status" in found) return found;
+          const api = yield* DigitalOceanApi;
+          yield* api.deleteShare(found.target);
+          const remaining = yield* api.getShare(found.target);
+          if (Option.isSome(remaining) && (remaining.value.id !== found.target.id || remaining.value.status !== "DELETED")) {
+            return refused("DigitalOcean has not confirmed removal of the recorded share");
+          }
+          return { status: "removed" as const };
+        }),
         create: ({ token: credential, spec }) => withApi(function* () {
           const api = yield* DigitalOceanApi;
           const token = credential.accessToken;

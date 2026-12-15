@@ -104,7 +104,7 @@ export interface IDigitalOceanApi {
   createTag(input: { readonly token: string; readonly name: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   /** Deletes a tag; one already gone counts as done. */
   deleteTag(input: { readonly token: string; readonly name: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
-  createShare(input: { readonly token: string; readonly name: string; readonly region: string; readonly sizeGib: number; readonly vpcIds: ReadonlyArray<string> }): Effect.fn.Return<Share, DigitalOceanRequestFailed>;
+  createShare(input: { readonly token: string; readonly name: string; readonly region: string; readonly sizeGib: number; readonly vpcIds: ReadonlyArray<string>; readonly fresh?: true }): Effect.fn.Return<Share, DigitalOceanRequestFailed>;
   getShare(input: { readonly token: string; readonly id: string; readonly region: string }): Effect.fn.Return<Option.Option<Share>, DigitalOceanRequestFailed>;
   shares(input: { readonly token: string; readonly region: Option.Option<string> }): Effect.fn.Return<ReadonlyArray<Share>, DigitalOceanRequestFailed>;
   resizeShare(input: { readonly token: string; readonly id: string; readonly region: string; readonly sizeGib: number }): Effect.fn.Return<void, DigitalOceanRequestFailed>;

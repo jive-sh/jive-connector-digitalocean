@@ -27,6 +27,28 @@ export const find = internalQuery({
 
 export const ofTag = internalQuery({ args: { tag: v.string() }, handler: (ctx, { tag }) => byTag(ctx, tag) });
 
+const shareReceipt = { organization: v.string(), connection: v.string(), holder: v.string(), filesystem: v.string(), shareId: v.string() };
+const freshShare = (ctx: Pick<QueryCtx, "db">, shareId: string) =>
+  ctx.db.query("freshShares").withIndex("by_share", (q) => q.eq("shareId", shareId)).unique();
+
+export const recordFreshShare = internalMutation({
+  args: { ...shareReceipt, region: v.string() },
+  handler: async (ctx, receipt) => {
+    if (await freshShare(ctx, receipt.shareId) !== null) return false;
+    await ctx.db.insert("freshShares", receipt);
+    return true;
+  },
+});
+
+export const recordedFreshShare = internalQuery({
+  args: shareReceipt,
+  handler: async (ctx, { shareId, organization, connection, holder, filesystem }) => {
+    const receipt = await freshShare(ctx, shareId);
+    return receipt !== null && receipt.organization === organization && receipt.connection === connection
+      && receipt.holder === holder && receipt.filesystem === filesystem ? receipt.region : null;
+  },
+});
+
 /** The organization's workers whose machines aren't confirmed gone: what the sweep checks. */
 export const withMachines = internalQuery({
   args: { organization: v.string() },

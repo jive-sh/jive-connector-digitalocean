@@ -1,6 +1,6 @@
 import { Option } from "effect";
 import { defineConnector } from "jive-abstract-connector";
-import { compute } from "jive-abstract-resource-provider-compute";
+import { scopedCompute } from "./scopedCompute";
 import type { SealedCredential } from "./credential";
 import { DIGITALOCEAN_API_URL } from "./digitalOceanApi/impl";
 import { DIGITALOCEAN_OAUTH_URL } from "./signIn/impl";
@@ -21,7 +21,7 @@ export const system = digitalOceanSystem({
   scopedPool: () => Option.fromNullishOr(process.env["WORKER_SCOPED_POOL"]),
 });
 
-export const connector: ReturnType<typeof defineConnector<readonly [typeof compute], SealedCredential>> = defineConnector({
-  providers: [compute],
+export const connector: ReturnType<typeof defineConnector<readonly [typeof scopedCompute], SealedCredential>> = defineConnector({
+  providers: [scopedCompute],
   system,
 });

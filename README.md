@@ -150,6 +150,24 @@ Choose active shares in one region, all reachable from the first share's first V
 and the host and export path DigitalOcean returns for each share. [NFS client support](https://docs.digitalocean.com/products/nfs/how-to/mount/)
 and TCP port 2049 are required for NFSv4.1.
 
+### Scoped filesystem proof
+
+Use these actions through the installed connection whose `WORKER_SCOPED_POOL` names the test pool. The
+filesystem operator needs `administer` on the named filesystem. The test worker's creator needs `run` on
+the pool and a `mount` grant pinned to the returned share ID.
+
+1. Call `filesystems.createFresh({ connection, caller, id, region, sizeGib })` with an unused
+   `<pool>/<name>` and at least 50 GiB. Only a DigitalOcean HTTP 201 response for that name and region
+   records a creation and returns `{ status: "created", shareId, region }`. A conflict or an unanswered
+   create yields no receipt. Resolve an unanswered create with the provider before starting another attempt.
+2. Call `filesystems.getExact({ connection, caller, id, shareId })` using the creation receipt. Wait for
+   `ready: true`, then start the bound worker with its pinned mount. Call
+   `workers.getPlacement({ connection, caller: workerCreator, id: pool, worker })` while its Droplet exists.
+   Compare the returned Droplet region with the share region and require its VPC ID in the share's `vpcIds`.
+3. Stop the worker through its bound lifecycle. Call `filesystems.removeExact({ connection, caller, id, shareId })`
+   with the original filesystem caller. The connector reads and removes only the recorded share ID.
+   A final `getExact` must report `missing`.
+
 ## A worker's life
 
 1. `workers:create` checks the spec first. It needs the image reference, environment names and values an env file can

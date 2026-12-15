@@ -70,6 +70,8 @@ export const cloud = {
   beforeTagCreate: undefined as (() => Promise<void>) | undefined,
   beforeDropletCreate: undefined as (() => Promise<void>) | undefined,
   afterDropletCreate: undefined as (() => Promise<void>) | undefined,
+  beforeShareCreate: undefined as (() => void) | undefined,
+  existingShareReplyStatus: 409,
   nextId: 1000,
 };
 
@@ -85,6 +87,8 @@ export function resetCloud(): void {
   cloud.beforeTagCreate = undefined;
   cloud.beforeDropletCreate = undefined;
   cloud.afterDropletCreate = undefined;
+  cloud.beforeShareCreate = undefined;
+  cloud.existingShareReplyStatus = 409;
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
   Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, consentScopes: digitalOceanOAuth.scopes.join(" "), shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
@@ -174,7 +178,11 @@ async function api(request: Request, path: string): Promise<Response> {
   }
   if (call === "POST /v2/nfs") {
     const body: any = await request.json();
-    const share: FakeShare = { id: `nfs-${cloud.nextId++}`, name: body.name, region: body.region, sizeGib: body.size_gib, status: "CREATING", host: "10.10.0.5", mountPath: `/team/${body.name}`, vpcIds: body.vpc_ids };
+    cloud.beforeShareCreate?.();
+    const existing = team.shares.find(({ name }) => name === body.name);
+    if (existing !== undefined) return Response.json({ share: shareJson(existing) }, { status: cloud.existingShareReplyStatus });
+    const id = `40000000-0000-4000-8000-${String(cloud.nextId++).padStart(12, "0")}`;
+    const share: FakeShare = { id, name: body.name, region: body.region, sizeGib: body.size_gib, status: "CREATING", host: "10.10.0.5", mountPath: `/team/${body.name}`, vpcIds: body.vpc_ids };
     team.shares.push(share);
     return Response.json({ share: shareJson(share) }, { status: 201 });
   }
@@ -192,7 +200,8 @@ async function api(request: Request, path: string): Promise<Response> {
   }
   const share = path.match(/^\/v2\/nfs\/([^/]+)$/);
   if (share !== null) {
-    const found = team.shares.find(({ id }) => id === share[1]);
+    const region = url.searchParams.get("region");
+    const found = team.shares.find((candidate) => candidate.id === share[1] && (region === null || candidate.region === region));
     if (found === undefined) return Response.json({ message: "not found" }, { status: 404 });
     if (method === "DELETE") { team.shares = team.shares.filter((s) => s !== found); return new Response(null, { status: 204 }); }
     return Response.json({ share: shareJson(found) });

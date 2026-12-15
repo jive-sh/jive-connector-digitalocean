@@ -1287,6 +1287,99 @@ describe("WORKER_SCOPED_POOL", () => {
   });
 });
 
+describe("scoped filesystem proof", () => {
+  const pool = "jive-compute-test";
+  const id = `${pool}/filesystem-proof`;
+  const admin = { holder: "organization:acme", organization: ORGANIZATION };
+  const grant = { ...ADMINISTER_FILESYSTEMS, instance: id };
+  const createFresh = () => action("filesystems:createFresh", { connection, caller: admin, id, region: "nyc2", sizeGib: 50 });
+  const foreignShare = {
+    id: "50000000-0000-4000-8000-000000000001", name: "jive-jive-compute-test-filesystem-proof",
+    region: "nyc2", sizeGib: 50, status: "ACTIVE", host: "10.10.0.6", mountPath: "/foreign", vpcIds: ["vpc-nyc2"],
+  };
+  const target = (shareId: string) => ({ connection, caller: admin, id, shareId });
+  const receipts = () => t.run((ctx) => ctx.db.query("freshShares").collect());
+
+  beforeEach(async () => {
+    process.env["WORKER_SCOPED_POOL"] = pool;
+    await t.run((ctx) => ctx.db.patch(ctx.db.normalizeId("connections", connection)!, { reach: [pool] }));
+    await allow([grant], admin.holder);
+  });
+
+  test.each([
+    { timing: "already exists", duringCreate: false, status: 409 },
+    { timing: "appears during the POST", duringCreate: true, status: 409 },
+    { timing: "is returned with HTTP 200", duringCreate: true, status: 200 },
+  ])("refuses ownership when a share $timing", async ({ duringCreate, status }) => {
+    cloud.existingShareReplyStatus = status;
+    if (duringCreate) cloud.beforeShareCreate = () => { cloud.shares.push({ ...foreignShare }); };
+    else cloud.shares.push({ ...foreignShare });
+    expect(await createFresh()).toMatchObject({ status: "refused" });
+    expect(await receipts()).toEqual([]);
+    expect(await action("filesystems:removeExact", target(foreignShare.id))).toMatchObject({ status: "refused" });
+    expect(cloud.shares).toEqual([foreignShare]);
+    expect(cloud.writes).toEqual(["POST /v2/nfs"]);
+  });
+
+  test("uses the recorded identity for readback and never removes a same-name replacement", async () => {
+    const created = await createFresh();
+    expect(created).toMatchObject({ status: "created", region: "nyc2" });
+    const [original] = cloud.shares;
+    expect(created.shareId).toBe(original!.id);
+    expect(await receipts()).toMatchObject([{ connection, organization: ORGANIZATION, holder: admin.holder, filesystem: id, shareId: created.shareId }]);
+    expect(await action("filesystems:getExact", target(created.shareId))).toMatchObject({ status: "found", ready: false, vpcIds: ["vpc-nyc2"] });
+    await allow([grant], WORKFLOW.holder);
+    cloud.apiCredentials.clear();
+    expect(await action("filesystems:removeExact", { ...target(created.shareId), caller: WORKFLOW })).toMatchObject({ status: "refused" });
+    expect(cloud.apiCredentials.size).toBe(0);
+    await allow([{ ...grant, immutableId: foreignShare.id }], admin.holder);
+    expect(await action("filesystems:removeExact", target(created.shareId))).toMatchObject({ status: "refused" });
+    expect(cloud.apiCredentials.size).toBe(0);
+    await allow([grant], admin.holder);
+    cloud.shares = [{ ...foreignShare }];
+    expect(await action("filesystems:getExact", target(created.shareId))).toEqual({ status: "missing" });
+    expect(await action("filesystems:removeExact", target(created.shareId))).toEqual({ status: "missing" });
+    expect(cloud.shares).toEqual([foreignShare]);
+    expect(cloud.writes).toEqual(["POST /v2/nfs"]);
+  });
+
+  test("reads the bound worker's exact region and VPC and only deletes the recorded share", async () => {
+    const { shareId } = await createFresh();
+    cloud.shares[0]!.status = "ACTIVE";
+    await allow([{ ...RUN, instance: pool }, { ...MOUNT, instance: id, immutableId: shareId }]);
+    const worker = `${pool}/${SPEC.name}`;
+    const call = { connection, caller: WORKFLOW, id: pool };
+    const spec = { ...SPEC, pool, filesystems: [{ filesystem: id, path: "/proof", readOnly: true }] };
+    expect(await action("workers:createBound", { ...call, spec })).toMatchObject({ status: "ready" });
+    const placement = await action("workers:getPlacement", { ...call, worker });
+    const filesystem = await action("filesystems:getExact", target(shareId));
+    expect(filesystem).toMatchObject({ status: "found", shareId, region: "nyc2", vpcIds: ["vpc-nyc2"], ready: true });
+    const [droplet] = cloud.droplets;
+    expect(placement).toEqual({ status: "found", dropletId: droplet!.id, region: filesystem.region, vpcId: filesystem.vpcIds[0] });
+    droplet!.region = "atl1";
+    expect(await action("workers:getPlacement", { ...call, worker })).toMatchObject({ status: "refused" });
+    droplet!.region = "nyc2";
+    const vpc = droplet!.vpcId;
+    droplet!.vpcId = null;
+    expect(await action("workers:getPlacement", { ...call, worker })).toMatchObject({ status: "refused" });
+    droplet!.vpcId = vpc;
+    expect(await action("workers:removeBound", { ...call, worker })).toEqual({ status: "removed" });
+    cloud.shares.push({ ...foreignShare, name: "keep-this-share" });
+    expect(await action("filesystems:removeExact", target(shareId))).toEqual({ status: "removed" });
+    expect(await action("filesystems:getExact", target(shareId))).toEqual({ status: "missing" });
+    expect(cloud.shares).toEqual([{ ...foreignShare, name: "keep-this-share" }]);
+    expect(cloud.writes.filter((call) => call.startsWith("DELETE /v2/nfs/"))).toEqual([`DELETE /v2/nfs/${shareId}`]);
+  });
+
+  test("refuses without reaching DigitalOcean when the mount is configured for another pool", async () => {
+    process.env["WORKER_SCOPED_POOL"] = "another-pool";
+    cloud.apiCredentials.clear();
+    expect(await createFresh()).toMatchObject({ status: "refused" });
+    expect(cloud.apiCredentials.size).toBe(0);
+    expect(cloud.writes).toEqual([]);
+  });
+});
+
 describe("filesystems", () => {
   test.each([
     { name: "refuses a mount granted only on the direct connection", worker: "direct-mount", direct: [RUN, MOUNT], shared: [RUN], missing: MOUNT },

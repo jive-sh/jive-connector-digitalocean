@@ -285,6 +285,21 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      createFresh: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          region: string;
+          sizeGib: number;
+        },
+        | { region: string; shareId: string; status: "created" }
+        | { reason: string; status: "refused" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       get: FunctionReference<
         "action",
         "internal",
@@ -305,6 +320,27 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             status: "found";
           }
         | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      getExact: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          shareId: string;
+        },
+        | {
+            ready: boolean;
+            region: string;
+            shareId: string;
+            status: "found";
+            vpcIds: Array<string>;
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -341,6 +377,21 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      removeExact: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          shareId: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -561,6 +612,21 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             };
             status: "found";
           }
+        | { status: "missing" }
+        | { reason: string; status: "refused" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      getPlacement: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          worker: string;
+        },
+        | { dropletId: number; region: string; status: "found"; vpcId: string }
         | { status: "missing" }
         | { reason: string; status: "refused" }
         | { reason: string; status: "refused" },

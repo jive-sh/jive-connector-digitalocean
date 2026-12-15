@@ -53,6 +53,7 @@ interface Request {
   readonly token: string;
   readonly purpose: string;
   readonly request: HttpClientRequest.HttpClientRequest;
+  readonly expectedStatus?: number;
 }
 
 const decodeRefusal = Schema.decodeUnknownOption(Schema.Struct({ message: Schema.String }));
@@ -79,6 +80,9 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
       const said = yield* pipe(response.json, Effect.map((body) => Option.getOrUndefined(decodeRefusal(body))?.message), Effect.orElseSucceed(() => undefined));
       const transient = response.status === 408 || response.status === 429 || (response.status >= 500 && response.status < 600);
       return yield* Effect.fail(failed(`it answered HTTP ${response.status}${said === undefined ? "" : `: ${redacted(said)}`}`, transient));
+    }
+    if (input.expectedStatus !== undefined && response.status !== input.expectedStatus) {
+      return yield* Effect.fail(failed(`it answered HTTP ${response.status} where HTTP ${input.expectedStatus} was required`));
     }
     if (response.status === 204) return Option.some(yield* pipe(Schema.decodeUnknownEffect(input.schema)(null), Effect.mapError(() => failed("it answered nothing where an answer was expected"))));
     const json = yield* pipe(response.json, Effect.mapError(() => failed("its answer is not JSON")));
@@ -186,14 +190,17 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
   }
 
   *createShare(input: Parameters<IDigitalOceanApi["createShare"]>[0]) {
-    const { token, name, region, sizeGib, vpcIds } = input;
+    const { token, name, region, sizeGib, vpcIds, fresh } = input;
     const body = { name, region, size_gib: sizeGib, vpc_ids: vpcIds };
-    const { share } = yield* this.required({ token, purpose: `create the share "${name}"`, request: this.post("/nfs", body), schema: ShareReply });
+    const { share } = yield* this.required({
+      token, purpose: `create the share "${name}"`, request: this.post("/nfs", body), schema: ShareReply,
+      ...(fresh ? { expectedStatus: 201 } : {}),
+    });
     return shareOf(share);
   }
 
   *getShare({ token, id, region }: { readonly token: string; readonly id: string; readonly region: string }) {
-    const found = yield* this.ask({ token, purpose: `read share ${id}`, request: this.get(`/nfs/${id}?region=${encodeURIComponent(region)}`), schema: ShareReply });
+    const found = yield* this.ask({ token, purpose: `read share ${id}`, request: this.get(`/nfs/${encodeURIComponent(id)}?region=${encodeURIComponent(region)}`), schema: ShareReply });
     return Option.map(found, ({ share }) => shareOf(share));
   }
 
@@ -209,7 +216,7 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
   }
 
   *deleteShare({ token, id, region }: { readonly token: string; readonly id: string; readonly region: string }) {
-    yield* this.deleted({ token, purpose: `delete share ${id}`, request: this.delete(`/nfs/${id}?region=${encodeURIComponent(region)}`) });
+    yield* this.deleted({ token, purpose: `delete share ${id}`, request: this.delete(`/nfs/${encodeURIComponent(id)}?region=${encodeURIComponent(region)}`) });
   }
 }
 

@@ -4,6 +4,10 @@ import type { Doc } from "./_generated/dataModel";
 import { DigitalOceanRequestFailed, type Droplet, type Firewall } from "./digitalOceanApi/interface";
 import { sha256Hex } from "./hashing";
 
+export const DEADLINE_GRACE_MS = 60_000;
+export const hasEnded = (state: Doc<"workers">["state"]): boolean =>
+  state === "succeeded" || state === "failed" || state === "timedOut";
+
 export interface WorkerScope {
   readonly pool: string;
   readonly organization: string;
@@ -28,8 +32,12 @@ export function* workerScope(input: {
     return yield* Effect.fail(new DigitalOceanRequestFailed({ purpose: "scope worker cleanup", detail: "WORKER_SCOPED_POOL must name one compute pool" }));
   }
   if (maybeConfigured.value !== pool) return Option.none();
+  return Option.some(yield* poolScope({ organization, pool }));
+}
+
+export function* poolScope({ organization, pool }: { readonly organization: string; readonly pool: string }): Effect.fn.Return<WorkerScope> {
   const hash = yield* Effect.promise(() => sha256Hex(JSON.stringify({ organization, pool })));
-  return Option.some({ organization, pool, organizationTag: yield* organizationTag(organization), poolTag: `jive-pool-${hash}` });
+  return { organization, pool, organizationTag: yield* organizationTag(organization), poolTag: `jive-pool-${hash}` };
 }
 
 export function belongsToPool({ record, scope }: { readonly record: Doc<"workers">; readonly scope: WorkerScope }): boolean {
@@ -53,11 +61,13 @@ export function matchesMachine(input: {
 }): boolean {
   const { scope, record, droplets, firewalls } = input;
   if (!belongsToPool({ scope, record }) || !/^jive-worker-[a-f0-9]{24}$/.test(record.tag)) return false;
+  if (record.connection !== undefined && (droplets.length > 1 || firewalls.length > 1)) return false;
   for (const droplet of droplets) {
+    if (record.connection !== undefined && droplet.region !== record.region) return false;
     if (record.dropletId !== null && droplet.id !== record.dropletId) return false;
     if (droplet.name !== dropletName(record.worker) || !droplet.tags.includes(record.tag)
       || droplet.tags.some((tag) => tag.startsWith("jive-worker-") && tag !== record.tag)) return false;
-    if (!hasScopeTags({ tags: droplet.tags, scope, allowLegacy: true })) return false;
+    if (!hasScopeTags({ tags: droplet.tags, scope, allowLegacy: record.connection === undefined })) return false;
   }
   return firewalls.every((firewall) =>
     (record.firewallId === null || firewall.id === record.firewallId) && firewall.name === record.tag

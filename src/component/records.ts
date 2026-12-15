@@ -1,6 +1,10 @@
 import { makeFunctionReference } from "convex/server";
 import { v, type Infer } from "convex/values";
+import { Effect, pipe } from "effect";
+import type { SystemFailure } from "jive-abstract-connector";
 import { workerState } from "jive-abstract-resource-provider-compute";
+import { connector, system } from "./connector";
+import { DEADLINE_GRACE_MS, hasEnded } from "./workerScope";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type QueryCtx } from "./_generated/server";
 
@@ -9,14 +13,11 @@ import { internalAction, internalMutation, internalQuery, type QueryCtx } from "
  * the report, and the scheduled removals.
  */
 
-/** How long past its deadline a worker's removal is tried, so a droplet that is just reporting can still report. */
-export const DEADLINE_GRACE_MS = 60_000;
-
 type State = Infer<typeof workerState>;
-const ENDED: ReadonlyArray<State> = ["succeeded", "failed", "timedOut"];
-export const hasEnded = (state: State): boolean => ENDED.includes(state);
 
 const byTag = (ctx: Pick<QueryCtx, "db">, tag: string) => ctx.db.query("workers").withIndex("by_tag", (q) => q.eq("tag", tag)).unique();
+const cleanupTarget = ({ tag, connection }: { tag: string; connection?: string }) =>
+  connection === undefined ? { tag } : { tag, connection };
 
 export const find = internalQuery({
   args: { organization: v.string(), worker: v.string() },
@@ -44,19 +45,46 @@ export const inPool = internalQuery({
 export const insert = internalMutation({
   args: {
     organization: v.string(), worker: v.string(), tag: v.string(), caller: v.object({ holder: v.string(), organization: v.string() }),
-    account: v.string(), region: v.string(), reportSecretHash: v.string(), deadline: v.number(), now: v.number(),
+    connection: v.optional(v.string()), account: v.string(), region: v.string(), reportSecretHash: v.string(), deadline: v.number(), now: v.number(),
   },
   handler: async (ctx, args): Promise<Id<"workers"> | null> => {
     const existing = await ctx.db.query("workers").withIndex("by_organization_and_worker", (q) => q.eq("organization", args.organization).eq("worker", args.worker)).unique();
     if (existing !== null) return null;
     const id = await ctx.db.insert("workers", {
       organization: args.organization, worker: args.worker, tag: args.tag, caller: args.caller, account: args.account, region: args.region,
+      ...(args.connection === undefined ? {} : { connection: args.connection, provisioning: true }),
       dropletId: null, firewallId: null, reportSecretHash: args.reportSecretHash, deadline: args.deadline,
       state: "starting", exitCode: null, output: null, createdAt: args.now, endedAt: null, machineRemovedAt: null,
     });
     // Whoever asks next, or nobody: at the deadline its machine is removed.
-    await ctx.scheduler.runAt(args.deadline + DEADLINE_GRACE_MS, makeFunctionReference<"action">("records:removeMachine"), { tag: args.tag });
+    await ctx.scheduler.runAt(args.deadline + DEADLINE_GRACE_MS, makeFunctionReference<"action">("records:removeMachine"), cleanupTarget(args));
+    // Outlive the connector's call limit even if the action dies without a finalizer.
+    if (args.connection !== undefined) {
+      await ctx.scheduler.runAfter(60_000, makeFunctionReference<"mutation">("records:stopProvisioning"), {
+        tag: args.tag, connection: args.connection, failure: "Worker creation was interrupted",
+      });
+    }
     return id;
+  },
+});
+
+/** A stop request ends the task but leaves the creator responsible for handing off its last attachment.
+ * A failed or interrupted creator has no more writes to wait for. Its recovery timer ignores completed starts. */
+export const stopProvisioning = internalMutation({
+  args: { tag: v.string(), connection: v.string(), failure: v.optional(v.string()) },
+  handler: async (ctx, { tag, connection, failure }) => {
+    const record = await byTag(ctx, tag);
+    if (record?.connection !== connection || record.machineRemovedAt !== null || (failure !== undefined && !record.provisioning)) return;
+    const now = Date.now();
+    const waiting = record.provisioning && failure === undefined;
+    const state: State = now >= record.deadline ? "timedOut" : "failed";
+    await ctx.db.patch(record._id, {
+      provisioning: waiting || undefined,
+      // A recorded firewall means the creator was cleared to send the droplet POST.
+      ...(failure !== undefined && record.firewallId !== null && record.dropletId === null ? { dropletPending: true } : {}),
+      ...(hasEnded(record.state) ? {} : { state, endedAt: now, reportSecretHash: null, failure }),
+    });
+    if (!waiting) await ctx.scheduler.runAfter(0, makeFunctionReference<"action">("records:removeMachine"), cleanupTarget(record));
   },
 });
 
@@ -64,11 +92,30 @@ export const attachMachine = internalMutation({
   args: { tag: v.string(), dropletId: v.optional(v.number()), firewallId: v.optional(v.string()) },
   handler: async (ctx, { tag, dropletId, firewallId }) => {
     const record = await byTag(ctx, tag);
-    if (record === null) return;
+    if (record === null) return false;
+    const bound = record.connection !== undefined;
+    const stopped = bound && hasEnded(record.state);
     await ctx.db.patch(record._id, {
-      ...(dropletId === undefined ? {} : { dropletId }),
+      ...(dropletId === undefined ? {} : { dropletId, dropletPending: undefined }),
       ...(firewallId === undefined ? {} : { firewallId }),
+      ...(bound && (stopped || dropletId !== undefined) ? { provisioning: undefined, machineRemovedAt: null } : {}),
     });
+    if (stopped) await ctx.scheduler.runAfter(0, makeFunctionReference<"action">("records:removeMachine"), cleanupTarget(record));
+    // A report can beat the droplet response. That task did start and has a result to return.
+    return !stopped || (dropletId !== undefined && record.output !== null);
+  },
+});
+
+/** Pin a verified late droplet before deletion so a partial cleanup can only retry that ID. */
+export const identifyDroplet = internalMutation({
+  args: { tag: v.string(), connection: v.string(), dropletId: v.number() },
+  handler: async (ctx, { tag, connection, dropletId }) => {
+    const record = await byTag(ctx, tag);
+    if (record?.connection !== connection || record.machineRemovedAt !== null) return false;
+    if (record.dropletId !== null) return record.dropletId === dropletId;
+    if (!record.dropletPending) return false;
+    await ctx.db.patch(record._id, { dropletId, dropletPending: undefined });
+    return true;
   },
 });
 
@@ -91,10 +138,14 @@ export const running = internalMutation({
 });
 
 export const machineRemoved = internalMutation({
-  args: { tag: v.string(), now: v.number() },
-  handler: async (ctx, { tag, now }) => {
+  args: { tag: v.string(), now: v.number(), dropletId: v.union(v.number(), v.null()), firewallId: v.union(v.string(), v.null()) },
+  handler: async (ctx, { tag, now, dropletId, firewallId }) => {
     const record = await byTag(ctx, tag);
-    if (record !== null && record.machineRemovedAt === null) await ctx.db.patch(record._id, { machineRemovedAt: now });
+    // A late attachment already queued its own cleanup. A stale listing cannot acknowledge it.
+    if (record !== null && record.machineRemovedAt === null && !record.provisioning &&
+      (record.connection === undefined || (record.dropletId === dropletId && record.firewallId === firewallId))) {
+      await ctx.db.patch(record._id, { machineRemovedAt: now, dropletPending: undefined });
+    }
   },
 });
 
@@ -112,7 +163,7 @@ export const acceptReport = internalMutation({
     if (now > record.deadline + DEADLINE_GRACE_MS) return "refused";
     const state: State = timedOut ? "timedOut" : exitCode === 0 ? "succeeded" : "failed";
     await ctx.db.patch(record._id, { state, exitCode: timedOut ? null : exitCode, output, endedAt: now, reportSecretHash: null });
-    await ctx.scheduler.runAfter(0, makeFunctionReference<"action">("records:removeMachine"), { tag });
+    if (!record.provisioning) await ctx.scheduler.runAfter(0, makeFunctionReference<"action">("records:removeMachine"), cleanupTarget(record));
     return "accepted";
   },
 });
@@ -125,16 +176,41 @@ const sameText = (a: string, b: string): boolean => {
   return difference === 0;
 };
 
-/**
- * Removes a worker's machine, through the component's own gated `workers:remove` as the caller that created it, so the
- * grant is checked again; a worker past its deadline that hasn't ended ends `timedOut` there. A refusal (a grant taken
- * away since) leaves the machine to the next call's sweep.
- */
+const CLEANUP_RETRY_DELAYS_MS = [60_000, 120_000, 240_000];
+
+/** The report, deadline and retries identify one worker by its random tag. */
 export const removeMachine = internalAction({
-  args: { tag: v.string() },
-  handler: async (ctx, { tag }): Promise<void> => {
+  args: { tag: v.string(), retry: v.optional(v.number()), connection: v.optional(v.string()) },
+  handler: async (ctx, { tag, retry = 0, connection }): Promise<void> => {
     const record: Doc<"workers"> | null = await ctx.runQuery(makeFunctionReference<"query">("records:ofTag"), { tag });
-    if (record === null || record.machineRemovedAt !== null) return;
+    if (record === null || record.provisioning || record.machineRemovedAt !== null) return;
+    if ((connection !== undefined || retry !== 0) && record.connection !== connection) return;
+    if (record.connection !== undefined) {
+      if (!hasEnded(record.state) && Date.now() < record.deadline) return;
+      const failure = await connector.withStoredConnection(ctx, {
+        connection: record.connection, organization: record.organization, resourceType: "worker", id: record.worker,
+      }, ({ token }) => pipe(
+        system.removeStoredWorker({ ctx, token, record }),
+        // Leave time to persist the retry before runSystem interrupts its callback.
+        Effect.timeoutOrElse({
+          duration: "15 seconds",
+          orElse: () => Effect.fail<SystemFailure>({ _tag: "SystemFailure", code: "transientRequest", message: "DigitalOcean cleanup timed out" }),
+        }),
+        Effect.tapError((error) => {
+          const delay = CLEANUP_RETRY_DELAYS_MS[retry];
+          if (error.code !== "transientRequest" || delay === undefined) return Effect.void;
+          return Effect.promise(async () => {
+            await ctx.scheduler.runAfter(delay, makeFunctionReference<"action">("records:removeMachine"), {
+              tag, connection: record.connection, retry: retry + 1,
+            });
+          });
+        }),
+      ));
+      if (failure !== null) console.warn(`Cleanup pending for ${record.worker} on its original connection: ${failure.reason}`);
+      return;
+    }
+    // A retry must never fall through to legacy team lookup if its attachment is missing.
+    if (retry !== 0) return;
     const connections: Array<{ connection: string; account: { id: string } }> = await ctx.runQuery(makeFunctionReference<"query">("connection:forOrganization"), { organization: record.organization });
     const own = connections.find(({ account }) => account.id === record.account);
     if (own === undefined) return;

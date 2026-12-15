@@ -7,6 +7,7 @@ import { Context, Data, type Effect, type Option } from "effect";
 export class DigitalOceanRequestFailed extends Data.TaggedError("DigitalOceanRequestFailed")<{
   readonly purpose: string;
   readonly detail: string;
+  readonly code?: "transientRequest";
 }> {
   override get message(): string {
     return `DigitalOcean could not ${this.purpose}: ${this.detail}`;

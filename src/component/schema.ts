@@ -17,8 +17,14 @@ export default defineSchema({
     worker: v.string(),
     /** The tag its droplet and firewall carry, unique to it: what the report and the sweep find it by. */
     tag: v.string(),
-    /** Who created it, which removing it acts as. */
+    /** The creator, including the stable holder supplied by the organization. */
     caller: v.object({ holder: v.string(), organization: v.string() }),
+    /** Only bound launches record an exact connection. Never infer it for an existing worker. */
+    connection: v.optional(v.string()),
+    /** Bound cleanup waits for the last provisioning write, or recovery after an interrupted start. */
+    provisioning: v.optional(v.boolean()),
+    /** The droplet POST may have succeeded without returning an ID. Keep its firewall until resolved. */
+    dropletPending: v.optional(v.boolean()),
     /** The DigitalOcean team whose connection started it: its machine is read and removed only through that connection. */
     account: v.string(),
     region: v.string(),

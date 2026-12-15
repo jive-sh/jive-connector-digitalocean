@@ -451,6 +451,65 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      createBound: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          spec: {
+            command: Array<string>;
+            cpus: number;
+            environment: Record<string, string>;
+            filesystems: Array<{
+              filesystem: string;
+              path: string;
+              readOnly?: boolean;
+            }>;
+            image: string;
+            memoryGib: number;
+            name: string;
+            network:
+              | { kind: "none" }
+              | {
+                  addresses: Array<string>;
+                  kind: "addresses";
+                  ports?: Array<number>;
+                }
+              | { kind: "internet" };
+            pool: string;
+            timeoutSeconds: number;
+          };
+        },
+        | {
+            resource: {
+              createdAt: number;
+              endedAt: number | null;
+              exitCode: number | null;
+              id: string;
+              machines: number;
+              name: string;
+              output: string | null;
+              pool: string;
+              state:
+                "starting" | "running" | "succeeded" | "failed" | "timedOut";
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       get: FunctionReference<
         "action",
         "internal",
@@ -475,6 +534,35 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             status: "found";
           }
         | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      getBound: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          worker: string;
+        },
+        | {
+            resource: {
+              createdAt: number;
+              endedAt: number | null;
+              exitCode: number | null;
+              id: string;
+              machines: number;
+              name: string;
+              output: string | null;
+              pool: string;
+              state:
+                "starting" | "running" | "succeeded" | "failed" | "timedOut";
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -515,6 +603,22 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      removeBound: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+          worker: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" }
         | { reason: string; status: "refused" },
         Name
       >;

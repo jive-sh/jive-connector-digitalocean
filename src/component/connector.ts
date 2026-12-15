@@ -14,12 +14,14 @@ function checkedUrl(name: string, fallback: string): string {
 }
 
 /** The system's code is in system.ts; the functions are in connection.ts and one file per resource type. */
+export const system = digitalOceanSystem({
+  apiUrl: () => checkedUrl("DIGITALOCEAN_API_URL", DIGITALOCEAN_API_URL),
+  oauthUrl: () => checkedUrl("DIGITALOCEAN_OAUTH_URL", DIGITALOCEAN_OAUTH_URL),
+  reportUrl: () => Option.fromNullishOr(process.env["WORKER_REPORT_URL"]),
+  scopedPool: () => Option.fromNullishOr(process.env["WORKER_SCOPED_POOL"]),
+});
+
 export const connector: ReturnType<typeof defineConnector<readonly [typeof compute], SealedCredential>> = defineConnector({
   providers: [compute],
-  system: digitalOceanSystem({
-    apiUrl: () => checkedUrl("DIGITALOCEAN_API_URL", DIGITALOCEAN_API_URL),
-    oauthUrl: () => checkedUrl("DIGITALOCEAN_OAUTH_URL", DIGITALOCEAN_OAUTH_URL),
-    reportUrl: () => Option.fromNullishOr(process.env["WORKER_REPORT_URL"]),
-    scopedPool: () => Option.fromNullishOr(process.env["WORKER_SCOPED_POOL"]),
-  }),
+  system,
 });

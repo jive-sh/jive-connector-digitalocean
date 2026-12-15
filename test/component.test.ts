@@ -1,5 +1,5 @@
 import { $ } from "bun";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { open, seal } from "jive-abstract-connector";
@@ -519,6 +519,597 @@ const share = {
   id: "nfs-1", name: "jive-decomp-compiler-cache", region: "atl1", sizeGib: 50, status: "ACTIVE",
   host: "10.10.0.5", mountPath: "/123456/old-share-uuid", vpcIds: ["vpc-atl1"],
 };
+
+describe("workers bound to a named pool", () => {
+  const poolGrant = { ...RUN, instance: SPEC.pool };
+  const worker = "decomp/run-1";
+  const binding = () => ({ connection, caller: WORKFLOW, id: SPEC.pool });
+  const pauseRequest = () => {
+    let arrive!: () => void;
+    let release!: () => void;
+    const arrived = new Promise<void>((resolve) => { arrive = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    return { arrived, release, pause: () => { arrive(); return released; } };
+  };
+  const sharedConnection = async () => {
+    const selected = await action("connection:connectShared", {
+      owner: "sam", uses: [{ organization: ORGANIZATION, reach: [SPEC.pool, "inputs"] }],
+      blob: consent({ code: SHARED_CODE }), requested: OFFERED_TYPES,
+    });
+    expect(selected.status).toBe("connected");
+    expect(selected.connection).not.toBe(connection);
+    return selected.connection as string;
+  };
+  const grantShared = (input: { connection: string; grants: Array<typeof RUN> }) =>
+    t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+      ...input, organization: ORGANIZATION, holder: WORKFLOW.holder,
+    });
+
+  test("one pool grant covers creation, retry, lookup and removal without sweeping an expired sibling", async () => {
+    await allow([poolGrant]);
+    expect(await create({ name: "sibling" })).toMatchObject({ status: "ready" });
+    const [sibling] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(sibling!._id, { deadline: Date.now() - 120_000 }));
+    const original = structuredClone(cloud.droplets[0]);
+    cloud.dropletQueries = [];
+    cloud.writes = [];
+    const start = { ...binding(), spec: SPEC };
+    const target = { ...binding(), worker };
+    const created = await action("workers:createBound", start);
+    expect(created).toMatchObject({ status: "ready", resource: { id: worker, machines: 1 } });
+    const [, record] = await workerRecords();
+    expect(record).toMatchObject({ caller: WORKFLOW, organization: ORGANIZATION, connection, worker });
+    expect(await action("workers:createBound", start)).toEqual(created);
+    expect(await action("workers:getBound", target)).toEqual({ status: "found", resource: created.resource });
+    expect(await action("workers:get", { connection, caller: WORKFLOW, id: worker })).toMatchObject({ status: "refused" });
+    expect(await action("workers:remove", { connection, caller: WORKFLOW, id: worker })).toMatchObject({ status: "refused" });
+    expect(await action("workers:removeBound", target)).toEqual({ status: "removed" });
+    expect(await action("workers:removeBound", target)).toEqual({ status: "removed" });
+    expect(await action("workers:getBound", target)).toMatchObject({ resource: { machines: 0, state: "failed" } });
+    expect(cloud.dropletQueries).toEqual(Array(5).fill(record!.tag));
+    expect(cloud.writes).toEqual([
+      "POST /v2/tags", "POST /v2/firewalls", "POST /v2/droplets",
+      `DELETE /v2/droplets/${record!.dropletId}`, `DELETE /v2/firewalls/${record!.firewallId}`, `DELETE /v2/tags/${record!.tag}`,
+    ]);
+    expect(cloud.droplets).toEqual([original]);
+    expect(cloud.tags).toEqual([sibling!.tag]);
+    expect(cloud.firewalls.map(({ id }) => id)).toEqual([sibling!.firewallId!]);
+    const grants = await t.run((ctx) => ctx.db.query("grants").collect());
+    expect(grants).toHaveLength(1);
+    expect(grants[0]).toMatchObject({ ...poolGrant, names: "createdIn", holder: WORKFLOW.holder });
+  });
+
+  test("a wildcard or worker grant cannot replace the named pool grant", async () => {
+    await allow([RUN, { ...RUN, instance: worker }]);
+    expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "refused" });
+    expect(await action("workers:getBound", { ...binding(), worker })).toMatchObject({ status: "refused" });
+    expect(await action("workers:removeBound", { ...binding(), worker })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test("an authorized sibling holder, pool or same-team connection cannot read, retry or stop the original", async () => {
+    const other = { ...WORKFLOW, holder: "workflow:other" };
+    const shared = await sharedConnection();
+    await grantShared({ connection: shared, grants: [poolGrant] });
+    await t.run((ctx) => ctx.db.patch(ctx.db.normalizeId("connections", connection)!, { reach: [SPEC.pool, "other"] }));
+    await allow([poolGrant, { ...RUN, instance: "other" }]);
+    await allow([poolGrant], other.holder);
+    expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "ready" });
+    cloud.apiCredentials.clear();
+    cloud.writes = [];
+    for (const access of [{ ...binding(), caller: other }, { ...binding(), connection: shared }, { ...binding(), id: "other" }]) {
+      expect(await action("workers:createBound", { ...access, spec: SPEC })).toMatchObject({ status: "refused" });
+      expect(await action("workers:getBound", { ...access, worker })).toEqual({ status: "missing" });
+      expect(await action("workers:removeBound", { ...access, worker })).toEqual({ status: "missing" });
+    }
+    expect(await action("workers:createBound", { ...binding(), spec: { ...SPEC, name: "bad/name" } })).toMatchObject({ status: "refused" });
+    expect(await action("workers:getBound", { ...binding(), worker: "decomp/run-1/more" })).toEqual({ status: "missing" });
+    expect([...cloud.apiCredentials]).toEqual([]);
+    expect(await create({}, other)).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+    expect(cloud.droplets).toHaveLength(1);
+  });
+
+  test("direct APIs still accept exact worker grants and a bound caller cannot adopt a legacy worker", async () => {
+    await allow([poolGrant, { ...RUN, instance: worker }]);
+    expect(await create()).toMatchObject({ status: "ready" });
+    const operator = { ...WORKFLOW, holder: "organization:acme" };
+    await allow([poolGrant], operator.holder);
+    expect(await create({}, operator)).toMatchObject({ status: "ready", resource: { id: worker } });
+    expect(cloud.droplets).toHaveLength(1);
+    expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "refused" });
+    expect(await action("workers:getBound", { ...binding(), worker })).toEqual({ status: "missing" });
+    expect(await action("workers:removeBound", { ...binding(), worker })).toEqual({ status: "missing" });
+    expect(await get()).toMatchObject({ status: "found", resource: { machines: 1 } });
+    expect(await action("workers:remove", { connection, caller: WORKFLOW, id: worker })).toEqual({ status: "removed" });
+    const [legacy] = await workerRecords();
+    expect(legacy!.connection).toBeUndefined();
+    expect(legacy!.caller).toEqual(WORKFLOW);
+  });
+
+  test.each([
+    { name: "accepted report", report: true, state: "succeeded" },
+    { name: "deadline", report: false, state: "timedOut" },
+  ])("$name cleans only the original worker after the grant moves to another same-team connection", async (example) => {
+    const original = await sharedConnection();
+    const access = { ...binding(), connection: original };
+    await grantShared({ connection: original, grants: [poolGrant] });
+    expect(await action("workers:createBound", { ...access, spec: SPEC })).toMatchObject({ status: "ready" });
+    const [record] = await workerRecords();
+    expect(record!.connection).toBe(original);
+    const body = reportOf(cloud.droplets[0]!);
+    await grantShared({ connection: original, grants: [] });
+    await allow([poolGrant]);
+    for (const operation of ["workers:getBound", "workers:removeBound"]) {
+      expect(await action(operation, { ...access, worker })).toMatchObject({ status: "refused" });
+      expect(await action(operation, { ...binding(), worker })).toEqual({ status: "missing" });
+    }
+    expect(await action("workers:createBound", { ...binding(), spec: { ...SPEC, name: "sibling" } })).toMatchObject({ status: "ready" });
+    const [, sibling] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(sibling!._id, { deadline: Date.now() - 120_000 }));
+    const grants = await t.run((ctx) => ctx.db.query("grants").collect());
+    cloud.writes = [];
+    cloud.dropletQueries = [];
+    cloud.apiCredentials.clear();
+    if (example.report) {
+      expect(await report({ ...body, secret: "wrong" })).toEqual({ status: "refused" });
+      expect(await report(body)).toEqual({ status: "accepted" });
+      await t.finishAllScheduledFunctions(() => {});
+      expect(await report(body)).toEqual({ status: "refused" });
+    } else {
+      const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+      expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
+        name: "records:removeMachine", args: [{ tag: record!.tag, connection: original }], scheduledTime: record!.deadline + 60_000,
+      });
+      await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 120_000 }));
+      await action("records:removeMachine", { tag: record!.tag });
+    }
+    await action("records:removeMachine", { tag: record!.tag });
+    expect([...cloud.apiCredentials]).toEqual(["shared"]);
+    expect(cloud.dropletQueries).toEqual([record!.tag]);
+    expect(cloud.writes).toEqual([
+      `DELETE /v2/droplets/${record!.dropletId}`, `DELETE /v2/firewalls/${record!.firewallId}`, `DELETE /v2/tags/${record!.tag}`,
+    ]);
+    expect(cloud.droplets.map(({ id }) => id)).toEqual([sibling!.dropletId!]);
+    expect(cloud.firewalls.map(({ id }) => id)).toEqual([sibling!.firewallId!]);
+    expect(cloud.tags).toEqual([sibling!.tag]);
+    const [ended, untouched] = await workerRecords();
+    expect(ended!.state).toBe(example.state);
+    expect(ended!.machineRemovedAt).not.toBeNull();
+    expect(untouched!.machineRemovedAt).toBeNull();
+    expect(await t.run((ctx) => ctx.db.query("grants").collect())).toEqual(grants);
+  });
+
+  test.each(["recovered", "disconnected", "lost consent", "changed identity", "replaced attachment", "still failing"])(
+    "the scheduled retry after a failed deadline delete respects the original attachment and retry limit (%s)",
+    async (outcome) => {
+      const original = await sharedConnection();
+      await grantShared({ connection: original, grants: [poolGrant] });
+      vi.useFakeTimers({ now: Date.now() });
+      try {
+        expect(await action("workers:createBound", { ...binding(), connection: original, spec: SPEC })).toMatchObject({ status: "ready" });
+        const [record] = await workerRecords();
+        await grantShared({ connection: original, grants: [] });
+        const deletion = `DELETE /v2/droplets/${record!.dropletId}`;
+        cloud.failing = deletion;
+        cloud.writes = [];
+        cloud.apiCredentials.clear();
+        cloud.dropletQueries = [];
+        vi.advanceTimersByTime(record!.deadline + 60_000 - Date.now());
+        await t.finishInProgressScheduledFunctions();
+        expect(cloud.writes).toEqual([deletion]);
+        expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+        const pending = () => t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect())
+          .filter(({ state }) => state.kind === "pending"));
+        expect(await pending()).toMatchObject([{
+          name: "records:removeMachine", args: [{ tag: record!.tag, connection: original, retry: 1 }], scheduledTime: Date.now() + 60_000,
+        }]);
+
+        if (outcome !== "still failing") cloud.failing = undefined;
+        if (outcome === "disconnected") {
+          await t.run((ctx) => ctx.db.delete(ctx.db.normalizeId("connections", original)!));
+        }
+        if (outcome === "lost consent") {
+          await t.run((ctx) => ctx.db.patch(ctx.db.normalizeId("connections", original)!, { resources: [FILESYSTEM], expiresAt: Date.now() - 1 }));
+        }
+        if (outcome === "changed identity") cloud.droplets[0]!.region = "nyc2";
+        if (outcome === "replaced attachment") await t.run((ctx) => ctx.db.patch(record!._id, { connection }));
+        const requests = cloud.requests;
+        vi.advanceTimersByTime(60_000);
+        await t.finishInProgressScheduledFunctions();
+        if (outcome === "still failing") {
+          for (const delay of [120_000, 240_000]) {
+            vi.advanceTimersByTime(delay);
+            await t.finishInProgressScheduledFunctions();
+          }
+        }
+        if (outcome === "recovered") {
+          expect(cloud.writes).toEqual([deletion, deletion, `DELETE /v2/firewalls/${record!.firewallId}`, `DELETE /v2/tags/${record!.tag}`]);
+          expect(cloud.dropletQueries).toEqual([record!.tag, record!.tag]);
+          expect((await workerRecords())[0]).toMatchObject({ state: "timedOut", machineRemovedAt: expect.any(Number) });
+          expect(cloud.droplets).toEqual([]);
+          expect(cloud.firewalls).toEqual([]);
+          expect(cloud.tags).toEqual([]);
+        } else {
+          if (outcome === "disconnected" || outcome === "lost consent" || outcome === "replaced attachment") expect(cloud.requests).toBe(requests);
+          if (outcome === "changed identity") expect(cloud.dropletQueries).toEqual([record!.tag, record!.tag]);
+          expect(cloud.writes).toEqual(Array(outcome === "still failing" ? 4 : 1).fill(deletion));
+          expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+        }
+        expect(await pending()).toEqual([]);
+        expect([...cloud.apiCredentials]).toEqual(["shared"]);
+        expect(await t.run((ctx) => ctx.db.query("grants").collect())).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("a deadline refreshes an expired original credential after all workflow grants are revoked", async () => {
+    await allow([poolGrant]);
+    expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "ready" });
+    const [record] = await workerRecords();
+    await allow([]);
+    await t.run(async (ctx) => {
+      await ctx.db.patch(record!._id, { deadline: Date.now() - 120_000 });
+      await ctx.db.patch(ctx.db.normalizeId("connections", connection)!, { expiresAt: Date.now() - 1 });
+    });
+    expect(await action("workers:getBound", { ...binding(), worker })).toMatchObject({ status: "refused" });
+    expect(cloud.refreshToken).toBe(REFRESH_TOKEN);
+    await action("records:removeMachine", { tag: record!.tag });
+    expect(cloud.refreshToken).not.toBe(REFRESH_TOKEN);
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(cloud.tags).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("grants").collect())).toEqual([]);
+    expect((await workerRecords())[0]!.state).toBe("timedOut");
+  });
+
+  test.each([
+    { name: "drops worker access", requested: [FILESYSTEM], reach: [SPEC.pool] },
+    { name: "drops the original pool", requested: [WORKER], reach: ["other"] },
+  ])("a replacement sign-in that $name blocks report and deadline cleanup before refresh", async ({ requested, reach }) => {
+    await allow([poolGrant]);
+    expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "ready" });
+    expect(await action("workers:createBound", { ...binding(), spec: { ...SPEC, name: "no-report" } })).toMatchObject({ status: "ready" });
+    const records = await workerRecords();
+    const deadline = records.find(({ worker }) => worker === "decomp/no-report")!;
+    const body = reportOf(cloud.droplets[0]!);
+    await allow([]);
+    cloud.consentScopes = credentialFor({ requested }).request.scopes.join(" ");
+    expect(await action("connection:connect", { organization: ORGANIZATION, reach, blob: consent({}), requested }))
+      .toMatchObject({ status: "connected", connection });
+    const stored = await t.run((ctx) => ctx.db.get(ctx.db.normalizeId("connections", connection)!));
+    expect(stored).toMatchObject({ reach, resources: requested });
+    await t.run((ctx) => ctx.db.patch(stored!._id, { expiresAt: Date.now() - 1 }));
+    const beforeCleanup = cloud.requests;
+    expect(await report(body)).toEqual({ status: "accepted" });
+    await t.finishAllScheduledFunctions(() => {});
+    await t.run((ctx) => ctx.db.patch(deadline._id, { deadline: Date.now() - 120_000 }));
+    await action("records:removeMachine", { tag: deadline.tag });
+    expect(cloud.requests).toBe(beforeCleanup);
+    const [reported, pending] = await workerRecords();
+    expect(reported).toMatchObject({ state: "succeeded", machineRemovedAt: null, connection });
+    expect(pending).toMatchObject({ _id: deadline._id, machineRemovedAt: null, connection });
+    expect(cloud.droplets.map(({ id }) => id)).toEqual(records.map(({ dropletId }) => dropletId!));
+    expect(cloud.firewalls.map(({ id }) => id)).toEqual(records.map(({ firewallId }) => firewallId!));
+    expect(cloud.tags).toEqual(records.map(({ tag }) => tag));
+  });
+
+  test("a disconnected creator stays pending even when the same team has another connection and a direct sweep runs", async () => {
+    const shared = await sharedConnection();
+    await grantShared({ connection: shared, grants: [poolGrant] });
+    await allow([poolGrant]);
+    expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "ready" });
+    const [record] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 120_000 }));
+    expect(await action("connection:disconnect", { connection, organization: ORGANIZATION })).toMatchObject({ status: "disconnected" });
+    cloud.writes = [];
+    cloud.apiCredentials.clear();
+    await action("records:removeMachine", { tag: record!.tag });
+    expect([...cloud.apiCredentials]).toEqual([]);
+    expect(await action("workers:create", { connection: shared, caller: WORKFLOW, spec: SPEC })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+    expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+  });
+
+  test("without a configured test pool, deletion still requires the original team, pool tag, droplet and firewall", async () => {
+    await allow([poolGrant]);
+    expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "ready" });
+    const [record] = await workerRecords();
+    const droplet = cloud.droplets[0]!;
+    const firewall = cloud.firewalls[0]!;
+    const tags = droplet.tags;
+    expect(tags.some((tag) => tag.startsWith("jive-pool-"))).toBe(true);
+    cloud.writes = [];
+    droplet.tags = tags.filter((tag) => !tag.startsWith("jive-pool-"));
+    expect(await action("workers:removeBound", { ...binding(), worker })).toMatchObject({ status: "refused" });
+    await allow([]);
+    await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 120_000 }));
+    const cleanup = () => action("records:removeMachine", { tag: record!.tag });
+    await cleanup();
+    droplet.tags = tags.filter((tag) => tag !== record!.tag);
+    await cleanup();
+    droplet.tags = tags;
+    firewall.dropletIds = [droplet.id, droplet.id + 1];
+    await cleanup();
+    firewall.dropletIds = [];
+    cloud.reportedTeamId = "team-other-uuid";
+    await cleanup();
+    cloud.reportedTeamId = "team-uuid";
+    cloud.failing = "GET /v2/account";
+    await cleanup();
+    expect(cloud.writes).toEqual([]);
+    expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+    cloud.failing = undefined;
+    await cleanup();
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(cloud.tags).toEqual([]);
+  });
+
+  test.each(["beforeTagCreate", "beforeDropletCreate"])(
+    "a stop during %s waits for the last attachment and cleans up after the grant moves",
+    async (stage) => {
+      const original = await sharedConnection();
+      const access = { ...binding(), connection: original };
+      await grantShared({ connection: original, grants: [poolGrant] });
+      const gate = pauseRequest();
+      cloud[stage] = gate.pause;
+      const start = action("workers:createBound", { ...access, spec: SPEC });
+      try {
+        await gate.arrived;
+        expect(await action("workers:removeBound", { ...access, worker })).toMatchObject({
+          status: "refused", reason: expect.stringContaining("removal is queued"),
+        });
+        const [pending] = await workerRecords();
+        expect(pending).toMatchObject({ state: "failed", provisioning: true, machineRemovedAt: null, dropletId: null });
+        await grantShared({ connection: original, grants: [] });
+        await allow([poolGrant]);
+        await action("records:removeMachine", { tag: pending!.tag, connection: original });
+        expect(cloud.writes.some((call) => call.startsWith("DELETE"))).toBe(false);
+        cloud.apiCredentials.clear();
+      } finally {
+        gate.release();
+      }
+      expect(await start).toMatchObject({ status: "refused" });
+      await t.finishAllScheduledFunctions(() => {});
+      const [ended] = await workerRecords();
+      expect(ended).toMatchObject({ connection: original, state: "failed", machineRemovedAt: expect.any(Number) });
+      expect(ended!.firewallId).not.toBeNull();
+      if (stage === "beforeDropletCreate") expect(ended!.dropletId).not.toBeNull();
+      else expect(cloud.writes).not.toContain("POST /v2/droplets");
+      expect([...cloud.apiCredentials]).toEqual(["shared"]);
+      expect(cloud.droplets).toEqual([]);
+      expect(cloud.firewalls).toEqual([]);
+      expect(cloud.tags).toEqual([]);
+    },
+  );
+
+  test("an accepted report before attachment keeps its result and schedules removal on attachment", async () => {
+    await allow([poolGrant]);
+    const gate = pauseRequest();
+    cloud.afterDropletCreate = gate.pause;
+    const start = action("workers:createBound", { ...binding(), spec: SPEC });
+    try {
+      await gate.arrived;
+      expect(await report(reportOf(cloud.droplets[0]!))).toEqual({ status: "accepted" });
+      expect((await workerRecords())[0]).toMatchObject({ state: "succeeded", provisioning: true, machineRemovedAt: null });
+    } finally {
+      gate.release();
+    }
+    expect(await start).toMatchObject({ status: "ready", resource: { state: "succeeded", exitCode: 0 } });
+    await t.finishAllScheduledFunctions(() => {});
+    expect((await workerRecords())[0]).toMatchObject({ state: "succeeded", machineRemovedAt: expect.any(Number) });
+    expect(cloud.droplets).toEqual([]);
+  });
+
+  test.each([
+    { stage: "afterDropletCreate", recovery: "first lookup" },
+    { stage: "beforeDropletCreate", recovery: "scheduled retry" },
+    { stage: "beforeDropletCreate", recovery: "authorized stop" },
+    { stage: "beforeDropletCreate", recovery: "retry after a failed delete" },
+  ])("an interrupted create keeps the firewall until the droplet is removed by $recovery", async ({ stage, recovery }) => {
+    await allow([poolGrant]);
+    const gate = pauseRequest();
+    cloud[stage] = gate.pause;
+    vi.useFakeTimers({ now: Date.now() });
+    try {
+      const start = action("workers:createBound", { ...binding(), spec: SPEC });
+      await gate.arrived;
+      vi.advanceTimersByTime(45_000);
+      expect(await start).toMatchObject({ status: "refused" });
+      expect(cloud.droplets).toHaveLength(stage === "beforeDropletCreate" ? 0 : 1);
+      expect((await workerRecords())[0]).toMatchObject({ provisioning: true, dropletId: null, machineRemovedAt: null });
+      if (recovery !== "authorized stop") await allow([]);
+      vi.advanceTimersByTime(15_000);
+      await t.finishInProgressScheduledFunctions();
+      vi.advanceTimersByTime(1);
+      await t.finishInProgressScheduledFunctions();
+      if (stage === "beforeDropletCreate") {
+        const [pending] = await workerRecords();
+        expect(pending).toMatchObject({ state: "failed", dropletPending: true, machineRemovedAt: null });
+        expect(cloud.firewalls).toMatchObject([{ id: pending!.firewallId, tags: [pending!.tag] }]);
+        expect(cloud.tags).toEqual([pending!.tag]);
+        const stop = () => action("workers:removeBound", { ...binding(), worker });
+        if (recovery === "authorized stop") expect(await stop()).toMatchObject({ status: "refused" });
+        expect(cloud.writes.some((call) => call.startsWith("DELETE"))).toBe(false);
+        // The server completes the abandoned POST even though the client has stopped listening.
+        const created = pauseRequest();
+        created.release();
+        cloud.afterDropletCreate = created.pause;
+        gate.release();
+        await created.arrived;
+        expect(cloud.droplets).toHaveLength(1);
+        const droplet = cloud.droplets[0]!;
+        expect(droplet.tags).toContain(pending!.tag);
+        expect(cloud.firewalls[0]!.tags).toEqual([pending!.tag]);
+        cloud.writes = [];
+        cloud.dropletQueries = [];
+        if (recovery === "authorized stop") {
+          droplet.region = "nyc2";
+          expect(await stop()).toMatchObject({ status: "refused" });
+          expect(cloud.writes).toEqual([]);
+          expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+          droplet.region = pending!.region;
+          expect(await stop()).toEqual({ status: "removed" });
+          expect(cloud.dropletQueries).toEqual([pending!.tag, pending!.tag]);
+        } else if (recovery === "retry after a failed delete") {
+          const originalId = droplet.id;
+          cloud.failing = `DELETE /v2/droplets/${originalId}`;
+          vi.advanceTimersByTime(60_000);
+          await t.finishInProgressScheduledFunctions();
+          expect((await workerRecords())[0]).toMatchObject({ dropletId: originalId, machineRemovedAt: null });
+          expect(cloud.writes).toEqual([cloud.failing]);
+          cloud.failing = undefined;
+          cloud.writes = [];
+          droplet.id = originalId + 1;
+          vi.advanceTimersByTime(120_000);
+          await t.finishInProgressScheduledFunctions();
+          expect(cloud.writes).toEqual([]);
+          expect(cloud.tags).toEqual([pending!.tag]);
+          expect(cloud.firewalls[0]!.id).toBe(pending!.firewallId!);
+          expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+          droplet.id = originalId;
+          await action("records:removeMachine", { tag: pending!.tag, connection });
+        } else {
+          vi.advanceTimersByTime(60_000);
+          await t.finishInProgressScheduledFunctions();
+          expect(cloud.dropletQueries).toEqual([pending!.tag]);
+        }
+        expect(Date.now()).toBeLessThan(pending!.deadline);
+        expect(cloud.writes).toEqual([
+          `DELETE /v2/droplets/${droplet.id}`, `DELETE /v2/firewalls/${pending!.firewallId}`, `DELETE /v2/tags/${pending!.tag}`,
+        ]);
+      }
+      expect((await workerRecords())[0]).toMatchObject({ state: "failed", dropletId: expect.any(Number), machineRemovedAt: expect.any(Number) });
+      expect(cloud.droplets).toEqual([]);
+      expect(cloud.firewalls).toEqual([]);
+      expect(cloud.tags).toEqual([]);
+    } finally {
+      gate.release();
+      vi.useRealTimers();
+    }
+  });
+
+  test("a stalled cleanup retries only the original worker, even with an expired sibling", async () => {
+    const original = await sharedConnection();
+    await grantShared({ connection: original, grants: [poolGrant] });
+    await allow([poolGrant]);
+    const gate = pauseRequest();
+    vi.useFakeTimers({ now: Date.now() });
+    try {
+      expect(await action("workers:createBound", { ...binding(), connection: original, spec: SPEC })).toMatchObject({ status: "ready" });
+      expect(await action("workers:createBound", { ...binding(), spec: { ...SPEC, name: "sibling" } })).toMatchObject({ status: "ready" });
+      const [record, sibling] = await workerRecords();
+      await t.run((ctx) => ctx.db.patch(sibling!._id, { deadline: Date.now() - 120_000 }));
+      await grantShared({ connection: original, grants: [] });
+      cloud.beforeDropletList = gate.pause;
+      cloud.writes = [];
+      cloud.dropletQueries = [];
+      cloud.apiCredentials.clear();
+      expect(await report(reportOf(cloud.droplets[0]!))).toEqual({ status: "accepted" });
+      vi.advanceTimersByTime(1);
+      await gate.arrived;
+      vi.advanceTimersByTime(15_000);
+      await t.finishInProgressScheduledFunctions();
+      expect(cloud.writes).toEqual([]);
+      expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+      const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+      expect(scheduled.filter(({ state }) => state.kind === "pending").map(({ args, scheduledTime }) => ({ args, scheduledTime })))
+        .toContainEqual({ args: [{ tag: record!.tag, connection: original, retry: 1 }], scheduledTime: Date.now() + 60_000 });
+      cloud.beforeDropletList = undefined;
+      gate.release();
+      vi.advanceTimersByTime(60_000);
+      await t.finishInProgressScheduledFunctions();
+      expect([...cloud.apiCredentials]).toEqual(["shared"]);
+      expect(cloud.dropletQueries).toEqual([record!.tag, record!.tag]);
+      expect(cloud.writes).toEqual([
+        `DELETE /v2/droplets/${record!.dropletId}`, `DELETE /v2/firewalls/${record!.firewallId}`, `DELETE /v2/tags/${record!.tag}`,
+      ]);
+      expect(cloud.droplets.map(({ id }) => id)).toEqual([sibling!.dropletId!]);
+      expect((await workerRecords())[0]).toMatchObject({ state: "succeeded", machineRemovedAt: expect.any(Number) });
+    } finally {
+      gate.release();
+      vi.useRealTimers();
+    }
+  });
+
+  test("an unresolved droplet POST keeps protection through empty retries until the deadline check", async () => {
+    await allow([poolGrant]);
+    cloud.failing = "POST /v2/droplets";
+    vi.useFakeTimers({ now: Date.now() });
+    try {
+      expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "refused" });
+      const [record] = await workerRecords();
+      await allow([]);
+      cloud.writes = [];
+      for (const delay of [1, 60_000, 120_000, 240_000]) {
+        vi.advanceTimersByTime(delay);
+        await t.finishInProgressScheduledFunctions();
+        expect(cloud.writes).toEqual([]);
+        expect(cloud.firewalls[0]!.id).toBe(record!.firewallId!);
+        expect(cloud.tags).toEqual([record!.tag]);
+        expect((await workerRecords())[0]).toMatchObject({ connection, state: "failed", machineRemovedAt: null });
+      }
+      expect(cloud.dropletQueries).toEqual(Array(4).fill(record!.tag));
+      vi.advanceTimersByTime(record!.deadline + 60_000 - Date.now());
+      await t.finishInProgressScheduledFunctions();
+      expect(cloud.dropletQueries).toEqual(Array(5).fill(record!.tag));
+      expect(cloud.firewalls).toEqual([]);
+      expect(cloud.tags).toEqual([]);
+      expect((await workerRecords())[0]!.machineRemovedAt).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("direct creation under a pool grant also checks a named share pin", async () => {
+    await allow([poolGrant, { ...MOUNT, immutableId: share.id }]);
+    const spec = { filesystems: [{ filesystem: MOUNT.instance, path: "/cache" }] };
+    cloud.shares.push({ ...share, id: "replacement" });
+    expect(await create(spec)).toMatchObject({ status: "refused", reason: expect.stringContaining("mount grant") });
+    expect(await workerRecords()).toEqual([]);
+    expect(cloud.writes).toEqual([]);
+    cloud.shares[0]!.id = share.id;
+    expect(await create(spec)).toMatchObject({ status: "ready" });
+  });
+
+  test("a named mount pinned to a share refuses a replacement with the same name before provisioning", async () => {
+    await allow([poolGrant, { ...MOUNT, immutableId: share.id }, { ...MOUNT, instance: "*" }]);
+    const start = { ...binding(), spec: { ...SPEC, filesystems: [{ filesystem: MOUNT.instance, path: "/cache" }] } };
+    cloud.shares.push({ ...share, id: "replacement" });
+    expect(await action("workers:createBound", start)).toMatchObject({ status: "refused" });
+    expect(await workerRecords()).toEqual([]);
+    expect(cloud.writes).toEqual([]);
+    cloud.shares[0]!.id = share.id;
+    expect(await action("workers:createBound", start)).toMatchObject({ status: "ready" });
+  });
+
+  test("mounts require the exact selected connection and honor read-only and default modes across pools", async () => {
+    const shared = await sharedConnection();
+    const mount = { ...MOUNT, instance: "inputs/source" };
+    const filesystems = [{ filesystem: mount.instance, path: "/source", readOnly: true }, { filesystem: MOUNT.instance, path: "/cache" }];
+    const start = { ...binding(), connection: shared, spec: { ...SPEC, filesystems } };
+    cloud.shares.push({ ...share }, { ...share, id: "nfs-2", name: "jive-inputs-source" });
+    await allow([poolGrant, MOUNT]);
+    await grantShared({ connection: shared, grants: [poolGrant, mount] });
+    expect(await action("workers:createBound", start)).toMatchObject({ status: "refused" });
+    await grantShared({ connection: shared, grants: [poolGrant, mount, { ...MOUNT, instance: "*" }] });
+    expect(await action("workers:createBound", start)).toMatchObject({ status: "refused" });
+    await grantShared({ connection: shared, grants: [poolGrant, mount, MOUNT] });
+    process.env["WORKER_SCOPED_POOL"] = SPEC.pool;
+    expect(await action("workers:createBound", start)).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+    process.env["WORKER_SCOPED_POOL"] = "jive-compute-test";
+    expect(await action("workers:createBound", start)).toMatchObject({ status: "ready" });
+    const script = cloud.droplets[0]!.userData;
+    expect(script).toContain("nfsvers=4.1,ro");
+    expect(script).toContain("target=/source,readonly,volume-nocopy");
+    expect(script).toContain("nfsvers=4.1,rw");
+    expect(script).toContain("target=/cache'");
+  });
+});
 
 describe("WORKER_SCOPED_POOL", () => {
   const pool = "jive-compute-test";

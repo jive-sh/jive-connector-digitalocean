@@ -62,9 +62,14 @@ export const cloud = {
   failingSecret: undefined as string | undefined,
   /** Every call that would change something, as "METHOD path". */
   writes: [] as Array<string>,
+  requests: 0,
+  reportedTeamId: "team-uuid",
   apiCredentials: new Set<"direct" | "shared" | "other-team">(),
   dropletQueries: [] as Array<string | null>,
   beforeDropletList: undefined as (() => Promise<void>) | undefined,
+  beforeTagCreate: undefined as (() => Promise<void>) | undefined,
+  beforeDropletCreate: undefined as (() => Promise<void>) | undefined,
+  afterDropletCreate: undefined as (() => Promise<void>) | undefined,
   nextId: 1000,
 };
 
@@ -72,9 +77,14 @@ export const cloud = {
 export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [] as Array<FakeFirewall>, shares: [] as Array<FakeShare>, tags: [] as Array<string> };
 
 export function resetCloud(): void {
+  cloud.requests = 0;
+  cloud.reportedTeamId = "team-uuid";
   cloud.apiCredentials.clear();
   cloud.dropletQueries = [];
   cloud.beforeDropletList = undefined;
+  cloud.beforeTagCreate = undefined;
+  cloud.beforeDropletCreate = undefined;
+  cloud.afterDropletCreate = undefined;
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
   Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, consentScopes: digitalOceanOAuth.scopes.join(" "), shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
@@ -105,13 +115,15 @@ async function api(request: Request, path: string): Promise<Response> {
   const url = new URL(request.url);
   const perPage = Number(url.searchParams.get("per_page") ?? "200");
   const offset = (Number(url.searchParams.get("page") ?? "1") - 1) * perPage;
-  if (call === "GET /v2/account") return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: "team-uuid", name: "Acme" } } });
+  if (call === "GET /v2/account") return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: cloud.reportedTeamId, name: "Acme" } } });
   if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES });
   if (call === "GET /v2/vpcs") return Response.json({ vpcs: VPCS });
   if (call === "POST /v2/droplets") {
     const body: any = await request.json();
+    await cloud.beforeDropletCreate?.();
     const droplet: FakeDroplet = { id: cloud.nextId++, name: body.name, region: body.region, size: body.size, image: body.image, tags: body.tags, userData: body.user_data, vpcId: body.vpc_uuid ?? null, status: "new" };
     team.droplets.push(droplet);
+    await cloud.afterDropletCreate?.();
     return Response.json({ droplet: dropletJson(droplet) }, { status: 202 });
   }
   if (call === "GET /v2/droplets") {
@@ -130,6 +142,7 @@ async function api(request: Request, path: string): Promise<Response> {
   }
   if (call === "POST /v2/tags") {
     const body: any = await request.json();
+    await cloud.beforeTagCreate?.();
     team.tags.push(body.name);
     return Response.json({ tag: { name: body.name } }, { status: 201 });
   }
@@ -214,6 +227,7 @@ export const serveDigitalOcean = () => Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   fetch(request) {
+    cloud.requests += 1;
     const path = new URL(request.url).pathname;
     return path.startsWith("/oauth/") ? oauth(request, path) : api(request, path);
   },

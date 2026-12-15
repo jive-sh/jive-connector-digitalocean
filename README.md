@@ -9,7 +9,7 @@ types:
 
 - **worker**: one task, run once from its container image on a droplet of its own. The droplet sits behind a Cloud
   Firewall, and Docker narrows the container further to the network its step's kind allows. A worker reports its
-  result once, and its droplet is always removed: when it reports, when it fails to start, and at its deadline.
+  result once. The connector schedules cleanup on report and at the deadline, and cleans up failed starts.
 - **filesystem**: a DigitalOcean network file share that the workers running at the same time mount.
 
 ## Install it in a Convex app
@@ -30,7 +30,7 @@ belong to that mount name, so an app keeps the name it already uses. The tables 
 | --- | --- |
 | `CONNECTION_KEY` | Seals each connection's DigitalOcean tokens. Unset, nothing connects |
 | `WORKER_REPORT_URL` | The HTTPS address of the app's route to `reports:report`, which every worker's droplet posts its result to. Unset, no worker starts |
-| `WORKER_SCOPED_POOL` | Optional exact pool name. Worker calls for this pool limit cleanup and filesystem mounts to that pool. Other pools retain organization-wide cleanup. |
+| `WORKER_SCOPED_POOL` | Optional exact pool name. Restricts filesystem mounts and direct sweeps for that pool. Bound operations never sweep. |
 | `DIGITALOCEAN_API_URL`, `DIGITALOCEAN_OAUTH_URL` | Unset, DigitalOcean's. Tests name fakes on 127.0.0.1; any other address must be HTTPS |
 
 The app must route `WORKER_REPORT_URL` to the component. `example/convex/http.ts` does it in one route, and answers
@@ -89,12 +89,39 @@ connection can refer to the same DigitalOcean team. When more than one connectio
 refuses to choose one. Pass the selected connection ID to `workers:create`. The connector uses that connection's
 credential and checks the caller's `run` grant and every filesystem `mount` grant on that same connection.
 
-Each worker record identifies its DigitalOcean team. Only connections for that team can read, list or remove the
-worker. Scheduled removal finds a connection by team ID, and each sweep stays within one team. Worker IDs are unique
-within an organization, so another team cannot start a worker with an ID already in use.
+Worker IDs are unique within an organization. Each record identifies the DigitalOcean team. Bound workers
+also record the exact connection used to start them.
 
 A connection makes no credential for a job (`issue` is `unavailable`). A task's droplet holds only its one-time report
 secret.
+
+## Run a workflow worker in a bound pool
+
+The organization supplies the connection, the pool ID and the caller's organization and stable holder from the
+installed binding. Give that holder one `run` grant naming the pool, for example `build`. Each call checks that
+exact grant and the connection's reach. A wildcard or a grant on an individual worker cannot replace it.
+
+1. Call `workers.createBound({ connection, caller, id: "build", spec })` with `spec.pool` set to `"build"`.
+   For a worker named `compile-1`, the result contains the ID `build/compile-1`.
+2. Call `workers.getBound({ connection, caller, id: "build", worker: "build/compile-1" })` to read the result.
+3. To stop the worker early, call `workers.removeBound` with the same arguments as `workers.getBound`.
+
+These operations return the same results as create, get and remove. A retry, read or removal must match the
+original organization, holder, connection and pool. Revoking the grant or moving it to another connection stops
+workflow access to the original worker. A new binding cannot adopt a worker created through a different connection,
+even on the same team. The connector creates no per-worker grants.
+
+Each bound mount requires a grant naming that filesystem on the bound connection. A wildcard grant cannot
+override a bound mount pin. To pin a grant, set `immutableId` to the DigitalOcean share ID. Both `workers.create`
+and `workers.createBound` check the share IDs returned by mount authorization and refuse a same-name replacement
+before provisioning. Direct calls still accept unpinned grants.
+The filesystem can be in another pool within reach unless `WORKER_SCOPED_POOL` names the worker's pool.
+The mount modes below apply to both APIs.
+
+Operators and CI can still call `workers.create` with `run` on the pool and `workers.get` and `workers.remove`
+with `run` on the full worker ID. An authorized direct create can still return an existing direct or legacy
+worker on the same team without changing its creator. For a bound worker, even a direct create retry must
+match the original holder and connection.
 
 ## Mount filesystems on a worker
 
@@ -127,7 +154,7 @@ and TCP port 2049 are required for NFSv4.1.
 
 1. `workers:create` checks the spec first. It needs the image reference, environment names and values an env file can
    carry, a timeout of 1 second to 24 hours, a network policy of addresses (never domains), and for each filesystem a
-   `mount` grant and a ready share. Any refusal comes before anything is made.
+   `mount` grant and a ready share. These checks run before provisioning.
 2. It writes the worker's record: its tag (`jive-worker-<random>`), its creator, its deadline and the sha256 of a
    one-time report secret. Only the hash is kept. The record also schedules the worker's removal for 60 seconds past
    its deadline.
@@ -142,7 +169,7 @@ and TCP port 2049 are required for NFSv4.1.
    `internet`, Docker's default. It then runs the task once, under `timeout` at the deadline.
 6. When the container exits, the droplet posts its exit code and the last 64 KiB of its output to `WORKER_REPORT_URL`
    with its secret. `reports:report` takes it once, before the deadline, and only with that worker's secret. The output
-   is stored as a file, and the worker's machine is removed at once.
+   is stored as a file, and the connector schedules removal as soon as provisioning finishes.
 7. `workers:get` answers the worker's state, exit code and output, before and after its machine is gone, and `machines`:
    how many droplets DigitalOcean shows carrying the worker's own tag at that moment (0.4.0), 0 once its machine is gone.
 
@@ -153,26 +180,62 @@ where Docker reads nothing of it.
 
 ### Cleanup
 
-A worker's machine (its droplets and its firewall) is removed by any of these, whichever comes first:
+An accepted report triggers removal once provisioning finishes. A second removal is scheduled at creation for 60 seconds after
+the deadline. If startup fails, the connector tries to remove the resources it already created.
 
-- the report;
-- the removal scheduled at the deadline, which acts through `workers:remove` as the worker's creator, so the grant is
-  checked again;
-- the sweep, which `workers:create`, `get` and `list` run. By default it removes the machine of each of the
-  organization's workers that has ended or is past its deadline. It also removes every droplet carrying the
-  organization's tag that no live worker owns.
+If removal overlaps a bound start, the connector records the stop and returns `refused` with a message that
+removal is queued. It waits for the in-flight creation request before confirming removal. Recording the firewall
+or droplet after a stop schedules cleanup in the same transaction. A failed start also schedules cleanup.
+If creation is still unfinished one minute after insertion, the connector ends the task and schedules cleanup
+using the worker's tag and any recorded IDs. An earlier report keeps its result.
 
-A machine is found by its recorded ids and by its own tag, so a droplet created just before its id could be recorded is
-removed too. A create that fails at DigitalOcean removes what it made and ends the worker `failed`. If every grant of
-the worker's creator is taken away, the scheduled removal is refused, and the machine waits for the organization's next
-worker call. Give workflows `run` on every worker (`*`) of their pools, so they can read and remove what they start.
+If a droplet request may have reached DigitalOcean but returned no ID, an empty listing leaves cleanup
+pending. The connector keeps the firewall and tag in place and retries after 1, 2 and 4 minutes.
+An authorized `workers.removeBound` also checks immediately. Once the connector verifies a late droplet,
+it records its ID and removes the droplet before deleting the firewall and tag. If no droplet appears,
+only a successful empty check at least 60 seconds past the worker deadline allows removal of the firewall
+and tag. A droplet that first appears after that last check needs operator cleanup.
 
-### Limit worker cleanup to one pool
+For a bound worker, scheduled actions look up the worker by its random tag and open only the recorded
+connection for its organization. Revoking a workflow grant still allows the connector to clean up that worker.
+Before refreshing the credential or calling DigitalOcean, the connector checks that the current sign-in still
+enables workers and reaches the recorded pool. If a replacement sign-in drops either permission, cleanup stays
+pending for the original operator, even if the connection ID is unchanged. The connector never restores workflow
+grants. Bound calls never sweep a pool or organization.
+
+Before deletion, the connector checks the DigitalOcean team and the recorded worker's identity. It checks the
+droplet ID when recorded, name, region, organization, pool and worker tags, and the firewall ID when recorded,
+name, tag and attached droplets.
+
+Each scheduled bound removal gives the DigitalOcean cleanup calls 15 seconds in total. If they time out,
+the API is unreachable or it returns HTTP 408, 429 or 5xx, the connector retries up to three times, waiting
+1, 2 and 4 minutes in turn. Each retry looks up the same worker, checks current consent on
+the original connection and verifies the cloud resources again. A missing connection, lost consent or an identity
+mismatch leaves cleanup pending without scheduling another retry. The separate deadline action still runs if
+report cleanup failed. Check the component warning and the original DigitalOcean resources before intervening.
+A machine can still incur charges while cleanup is pending.
+
+For direct and legacy workers, scheduled removal still calls `workers:remove` as the creator through a connection
+for the recorded team. Direct create, get and list also retry missed removals and clean up orphan droplets.
+These sweeps skip bound workers.
+
+### Drain existing workflow workers before switching to 0.3.0
+
+1. Stop launches through the old workflow path. Keep the report route, original confirmed connection attachment
+   and legacy lifecycle grants in place while those workers finish.
+2. Check every old worker record against the original DigitalOcean resources. Confirm that all droplets and
+   firewalls are gone. A completed task alone does not prove removal. If several connections serve the same
+   team, use existing operator evidence linking the launch to the exact attachment. A team match or a new
+   attachment cannot establish who created the worker. Leave ambiguous cases for operator review.
+3. Only after all old machines are gone, remove the old workflow grants and switch launches to the named pool
+   bindings. Keep the component mount and existing records. No connection IDs are backfilled.
+
+### Limit direct worker cleanup to one pool
 
 Set `WORKER_SCOPED_POOL: "jive-compute-test"` in the existing component's `app.use` environment. Use that exact
 pool in the create spec and list parent, and use `jive-compute-test/<name>` for get and remove. The same connection
-can serve other pools. **Calls for other pools still sweep the whole organization on that team**, as do all calls
-when the setting is absent. Keep test requests within the selected pool. The setting grants no permissions and
+can serve other pools. Direct create, get and list for other pools still sweep the organization on that team,
+as they do when the setting is absent. Keep test requests within the selected pool. The setting grants no permissions and
 does not restrict separate filesystem operations.
 
 For the selected pool, creation accepts only filesystem IDs in that pool and checks each mount grant. New droplets
@@ -256,7 +319,10 @@ DigitalOcean lists as required by `droplet:create`, and no longer for `firewall:
 ## What CI verifies
 
 The GitHub Actions audit runs `bun test`. The component tests use Convex in memory and a fake DigitalOcean API.
-They compare the migrated records, retry an active worker and exercise the grant checks. On the Ubuntu runner,
+They compare migrated records, retry active workers, and check bound access and provider cleanup after a grant
+moves to another connection on the same team. They also cover removal during creation, interrupted starts,
+stalled cleanup requests, scheduled retries after grant removal and both create APIs refusing a same-name
+replacement for a pinned share. On the Ubuntu runner,
 Docker registers the generated NFS driver options without connecting to the fake host. Two worker containers
 then use one local Docker volume. The first writes a file with the default mount. The second reads it and
 must get a read-only filesystem error on write.

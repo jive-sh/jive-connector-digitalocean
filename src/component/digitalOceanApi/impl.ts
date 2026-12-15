@@ -67,15 +67,18 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
    * so its cause is kept with the worker that failed; long hex runs (a token, a report secret) are cut from it first.
    */
   private *ask<A>(input: Request & { readonly schema: Schema.Codec<A, unknown> }): Effect.fn.Return<Option.Option<A>, DigitalOceanRequestFailed> {
-    const failed = (detail: string) => new DigitalOceanRequestFailed({ purpose: input.purpose, detail });
+    const failed = (detail: string, transient = false) => new DigitalOceanRequestFailed({
+      purpose: input.purpose, detail, ...(transient ? { code: "transientRequest" as const } : {}),
+    });
     const response = yield* pipe(
       this.client.execute(pipe(input.request, HttpClientRequest.bearerToken(input.token))),
-      Effect.mapError(() => failed("it could not be reached")),
+      Effect.mapError(({ reason }) => failed("it could not be reached", reason._tag === "TransportError")),
     );
     if (response.status === 404) return Option.none();
     if (response.status < 200 || response.status >= 300) {
       const said = yield* pipe(response.json, Effect.map((body) => Option.getOrUndefined(decodeRefusal(body))?.message), Effect.orElseSucceed(() => undefined));
-      return yield* Effect.fail(failed(`it answered HTTP ${response.status}${said === undefined ? "" : `: ${redacted(said)}`}`));
+      const transient = response.status === 408 || response.status === 429 || (response.status >= 500 && response.status < 600);
+      return yield* Effect.fail(failed(`it answered HTTP ${response.status}${said === undefined ? "" : `: ${redacted(said)}`}`, transient));
     }
     if (response.status === 204) return Option.some(yield* pipe(Schema.decodeUnknownEffect(input.schema)(null), Effect.mapError(() => failed("it answered nothing where an answer was expected"))));
     const json = yield* pipe(response.json, Effect.mapError(() => failed("its answer is not JSON")));

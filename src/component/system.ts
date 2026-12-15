@@ -84,9 +84,11 @@ function* removeMachine(input: { readonly ctx: SystemCtx; readonly token: string
   const scoped = Option.isSome(maybeScope);
   const tagged = yield* api.dropletsTagged({ token, tag: record.tag, allPages: scoped });
   const droplets = new Set(tagged.map(({ id }) => id));
-  const findFirewalls = () => Effect.map(api.firewalls({ token, allPages: scoped }), (firewalls) =>
-    firewalls.filter(({ id, name, tags }) =>
-      id === record.firewallId || name === record.tag || (scoped && tags.includes(record.tag))));
+  function* findFirewalls() {
+    const firewalls = yield* api.firewalls({ token, allPages: scoped });
+    return firewalls.filter(({ id, name, tags }) =>
+      id === record.firewallId || name === record.tag || (scoped && tags.includes(record.tag)));
+  }
   let verifiedFirewalls: ReadonlyArray<Firewall> | undefined;
   if (scoped) {
     verifiedFirewalls = yield* findFirewalls();

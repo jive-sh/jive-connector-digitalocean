@@ -531,6 +531,17 @@ describe("workers bound to a named pool", () => {
     const released = new Promise<void>((resolve) => { release = resolve; });
     return { arrived, release, pause: () => { arrive(); return released; } };
   };
+  // Convex pins each mutation's clock to at least the last commit. A runAfter(0) handoff
+  // can therefore be due several ticks beyond the test clock, even after its parent finished.
+  const finishNextJob = async (name: "records:stopProvisioning" | "records:removeMachine") => {
+    const jobs = () => t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    const [next] = (await jobs()).filter((job) => job.name === name && job.state.kind === "pending")
+      .sort((a, b) => a.scheduledTime - b.scheduledTime);
+    if (!next) throw new Error(`No pending ${name}`);
+    vi.advanceTimersByTime(Math.max(0, Math.ceil(next.scheduledTime - Date.now())) + 1);
+    await t.finishInProgressScheduledFunctions();
+    expect((await jobs()).find((job) => job._id === next._id)?.state.kind).toBe("success");
+  };
   const sharedConnection = async () => {
     const selected = await action("connection:connectShared", {
       owner: "sam", uses: [{ organization: ORGANIZATION, reach: [SPEC.pool, "inputs"] }],
@@ -920,12 +931,13 @@ describe("workers bound to a named pool", () => {
       vi.advanceTimersByTime(45_000);
       expect(await start).toMatchObject({ status: "refused" });
       expect(cloud.droplets).toHaveLength(stage === "beforeDropletCreate" ? 0 : 1);
-      expect((await workerRecords())[0]).toMatchObject({ provisioning: true, dropletId: null, machineRemovedAt: null });
+      const [starting] = await workerRecords();
+      expect(starting).toMatchObject({ provisioning: true, dropletId: null, machineRemovedAt: null });
       if (recovery !== "authorized stop") await allow([]);
-      vi.advanceTimersByTime(15_000);
-      await t.finishInProgressScheduledFunctions();
-      vi.advanceTimersByTime(1);
-      await t.finishInProgressScheduledFunctions();
+      await finishNextJob("records:stopProvisioning");
+      await finishNextJob("records:removeMachine");
+      expect(Date.now()).toBeLessThan(starting!.deadline);
+      expect(cloud.dropletQueries).toEqual([starting!.tag]);
       if (stage === "beforeDropletCreate") {
         const [pending] = await workerRecords();
         expect(pending).toMatchObject({ state: "failed", dropletPending: true, machineRemovedAt: null });
@@ -957,15 +969,13 @@ describe("workers bound to a named pool", () => {
         } else if (recovery === "retry after a failed delete") {
           const originalId = droplet.id;
           cloud.failing = `DELETE /v2/droplets/${originalId}`;
-          vi.advanceTimersByTime(60_000);
-          await t.finishInProgressScheduledFunctions();
+          await finishNextJob("records:removeMachine");
           expect((await workerRecords())[0]).toMatchObject({ dropletId: originalId, machineRemovedAt: null });
           expect(cloud.writes).toEqual([cloud.failing]);
           cloud.failing = undefined;
           cloud.writes = [];
           droplet.id = originalId + 1;
-          vi.advanceTimersByTime(120_000);
-          await t.finishInProgressScheduledFunctions();
+          await finishNextJob("records:removeMachine");
           expect(cloud.writes).toEqual([]);
           expect(cloud.tags).toEqual([pending!.tag]);
           expect(cloud.firewalls[0]!.id).toBe(pending!.firewallId!);
@@ -973,8 +983,7 @@ describe("workers bound to a named pool", () => {
           droplet.id = originalId;
           await action("records:removeMachine", { tag: pending!.tag, connection });
         } else {
-          vi.advanceTimersByTime(60_000);
-          await t.finishInProgressScheduledFunctions();
+          await finishNextJob("records:removeMachine");
           expect(cloud.dropletQueries).toEqual([pending!.tag]);
         }
         expect(Date.now()).toBeLessThan(pending!.deadline);
@@ -1044,17 +1053,17 @@ describe("workers bound to a named pool", () => {
       const [record] = await workerRecords();
       await allow([]);
       cloud.writes = [];
-      for (const delay of [1, 60_000, 120_000, 240_000]) {
-        vi.advanceTimersByTime(delay);
-        await t.finishInProgressScheduledFunctions();
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await finishNextJob("records:removeMachine");
+        expect(Date.now()).toBeLessThan(record!.deadline);
         expect(cloud.writes).toEqual([]);
         expect(cloud.firewalls[0]!.id).toBe(record!.firewallId!);
         expect(cloud.tags).toEqual([record!.tag]);
         expect((await workerRecords())[0]).toMatchObject({ connection, state: "failed", machineRemovedAt: null });
       }
       expect(cloud.dropletQueries).toEqual(Array(4).fill(record!.tag));
-      vi.advanceTimersByTime(record!.deadline + 60_000 - Date.now());
-      await t.finishInProgressScheduledFunctions();
+      await finishNextJob("records:removeMachine");
+      expect(Date.now()).toBeGreaterThanOrEqual(record!.deadline + 60_000);
       expect(cloud.dropletQueries).toEqual(Array(5).fill(record!.tag));
       expect(cloud.firewalls).toEqual([]);
       expect(cloud.tags).toEqual([]);

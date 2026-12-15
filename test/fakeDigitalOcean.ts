@@ -7,6 +7,9 @@ export const REFRESH_TOKEN = "do-refresh-token-test";
 export const CLIENT_ID = digitalOceanOAuth.clientId;
 export const REDIRECT_URI = "https://adventurous-viper-740.convex.site/connectors/oauth/callback";
 export const CODE = "consent-code";
+/** A separate sign-in to the same team, shared with the organization. */
+export const SHARED_CODE = "consent-code-shared";
+const SHARED_ACCESS_TOKEN = "do-access-token-shared";
 /** A second DigitalOcean team the same organization connects: its own consent code and token. */
 export const OTHER_CODE = "consent-code-other-team";
 export const OTHER_ACCESS_TOKEN = "do-access-token-other-team";
@@ -59,6 +62,7 @@ export const cloud = {
   failingSecret: undefined as string | undefined,
   /** Every call that would change something, as "METHOD path". */
   writes: [] as Array<string>,
+  apiCredentials: new Set<"direct" | "shared" | "other-team">(),
   dropletQueries: [] as Array<string | null>,
   beforeDropletList: undefined as (() => Promise<void>) | undefined,
   nextId: 1000,
@@ -68,6 +72,7 @@ export const cloud = {
 export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [] as Array<FakeFirewall>, shares: [] as Array<FakeShare>, tags: [] as Array<string> };
 
 export function resetCloud(): void {
+  cloud.apiCredentials.clear();
   cloud.dropletQueries = [];
   cloud.beforeDropletList = undefined;
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
@@ -88,7 +93,9 @@ const shareJson = (s: FakeShare) => ({ id: s.id, name: s.name, region: s.region,
 async function api(request: Request, path: string): Promise<Response> {
   const authorization = request.headers.get("authorization");
   const otherTeam = authorization === `Bearer ${OTHER_ACCESS_TOKEN}`;
-  if (authorization !== `Bearer ${ACCESS_TOKEN}` && !otherTeam) return Response.json({ message: LEAK }, { status: 401 });
+  const shared = authorization === `Bearer ${SHARED_ACCESS_TOKEN}`;
+  if (authorization !== `Bearer ${ACCESS_TOKEN}` && !otherTeam && !shared) return Response.json({ message: LEAK }, { status: 401 });
+  cloud.apiCredentials.add(shared ? "shared" : otherTeam ? "other-team" : "direct");
   // Every call that would change something is recorded in `cloud.writes`, whichever team made it.
   const team = otherTeam ? otherTeamCloud : cloud;
   const method = request.method;
@@ -188,6 +195,7 @@ async function oauth(request: Request, path: string): Promise<Response> {
     if (form.get("grant_type") === "authorization_code") {
       const ok = form.get("client_id") === CLIENT_ID && form.get("redirect_uri") === REDIRECT_URI && form.get("code_verifier") === VERIFIER;
       if (ok && form.get("code") === CODE) return Response.json(tokens);
+      if (ok && form.get("code") === SHARED_CODE) return Response.json({ ...tokens, access_token: SHARED_ACCESS_TOKEN, refresh_token: "do-refresh-token-shared" });
       if (ok && form.get("code") === OTHER_CODE) return Response.json({ ...tokens, access_token: OTHER_ACCESS_TOKEN, refresh_token: "do-refresh-token-other-team" });
       return Response.json({ error: "invalid_grant", error_description: LEAK }, { status: 400 });
     }

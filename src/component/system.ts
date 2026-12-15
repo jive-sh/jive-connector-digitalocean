@@ -56,7 +56,6 @@ const records = {
   machineRemoved: makeFunctionReference<"mutation", { tag: string; now: number }, null>("records:machineRemoved"),
   outputText: makeFunctionReference<"action", { output: string }, string | null>("records:outputText"),
 };
-const connectionsOf = makeFunctionReference<"query", { organization: string }, Array<{ connection: string; account: { id: string } }>>("connection:forOrganization");
 const authorized = makeFunctionReference<"query", Record<string, unknown>, { status: string; reason?: string }>("connection:authorized");
 
 /** Convex's own calls as Effects; the component's functions never fail for the system's reasons, so a throw is a defect. */
@@ -165,20 +164,16 @@ function* workerOf(input: { readonly ctx: SystemCtx; readonly token: string; rea
 }
 
 /** Each filesystem a worker mounts, if the caller may mount it and its share is ready; else why not. */
-function* mountedFilesystems(input: { readonly ctx: SystemCtx; readonly credential: DigitalOceanCredential; readonly caller: Caller; readonly spec: WorkerSpec }) {
-  const { ctx, credential, caller, spec } = input;
-  const token = credential.accessToken;
+function* mountedFilesystems(input: { readonly ctx: SystemCtx; readonly connection: string; readonly token: string; readonly caller: Caller; readonly spec: WorkerSpec }) {
+  const { ctx, connection, token, caller, spec } = input;
   const api = yield* DigitalOceanApi;
   if (spec.filesystems.length === 0) return { filesystems: [] as Array<MountedFilesystem & { readonly share: Share }> };
-  // The grant is checked on the connection whose token this is: the one connected as this team.
-  const found = (yield* run(() => ctx.runQuery(connectionsOf, { organization: caller.organization }))).find(({ account }) => account.id === credential.account);
-  if (found === undefined) return refused("the organization has no compute connection for this DigitalOcean team");
   const authorizedMounts: Array<{ readonly id: string; readonly path: string; readonly readOnly: boolean }> = [];
   for (const { filesystem, path, readOnly = false } of spec.filesystems) {
     const parsed = compute.resourceTypes.filesystem.id.parse(filesystem);
     if (parsed === null) return refused(`"${filesystem}" is no filesystem id`);
     const allowed = yield* run(() => ctx.runQuery(authorized, {
-      connection: found.connection, caller, grant: { resourceType: "filesystem", instance: parsed.id, permission: "mount" }, names: "resource", reach: parsed.reach,
+      connection, caller, grant: { resourceType: "filesystem", instance: parsed.id, permission: "mount" }, names: "resource", reach: parsed.reach,
     }));
     if (allowed.status !== "allowed") return refused(`${caller.holder} may not mount ${filesystem}${allowed.reason === undefined ? "" : `: ${allowed.reason}`}`);
     authorizedMounts.push({ id: parsed.id, path, readOnly });
@@ -195,8 +190,8 @@ function* mountedFilesystems(input: { readonly ctx: SystemCtx; readonly credenti
 }
 
 /** Starts a worker: its record first, then its firewall, then its droplet. Anything made before a failure is removed. */
-function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: DigitalOceanCredential; readonly caller: Caller; readonly spec: WorkerSpec; readonly reportUrl: Option.Option<string>; readonly maybeScope: Option.Option<WorkerScope> }) {
-  const { ctx, credential, caller, spec, reportUrl, maybeScope } = input;
+function* createWorker(input: { readonly ctx: SystemCtx; readonly connection: string; readonly credential: DigitalOceanCredential; readonly caller: Caller; readonly spec: WorkerSpec; readonly reportUrl: Option.Option<string>; readonly maybeScope: Option.Option<WorkerScope> }) {
+  const { ctx, connection, credential, caller, spec, reportUrl, maybeScope } = input;
   const token = credential.accessToken;
   const api = yield* DigitalOceanApi;
   const organization = caller.organization;
@@ -219,7 +214,7 @@ function* createWorker(input: { readonly ctx: SystemCtx; readonly credential: Di
   const containerRefusal = refusalOfContainer({ image: spec.image, environment: spec.environment, filesystems: spec.filesystems.map(({ path }) => ({ host: "", exportPath: "", containerPath: path })) });
   if (containerRefusal !== null) return refused(containerRefusal);
 
-  const mounted = yield* mountedFilesystems({ ctx, credential, caller, spec });
+  const mounted = yield* mountedFilesystems({ ctx, connection, token, caller, spec });
   if ("status" in mounted) return mounted;
   const region = mounted.filesystems[0]?.share.region ?? credential.region;
   const size = cheapestSize({ sizes: yield* api.sizes(token), region, cpus: spec.cpus, memoryGib: spec.memoryGib });
@@ -355,9 +350,9 @@ export function digitalOceanSystem(input: {
     issue: () => Effect.succeed({ status: "unavailable" as const, reason: "a compute connection makes no credential for a job" }),
     resources: {
       worker: {
-        create: ({ token: sealed, ctx, caller, spec }) => withApi(function* () {
+        create: ({ token: sealed, ctx, connection, caller, spec }) => withApi(function* () {
           const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: spec.pool });
-          return yield* createWorker({ ctx, credential: yield* teamOf(sealed), caller, spec, reportUrl: input.reportUrl(), maybeScope });
+          return yield* createWorker({ ctx, connection, credential: yield* teamOf(sealed), caller, spec, reportUrl: input.reportUrl(), maybeScope });
         }),
         get: ({ token: sealed, ctx, caller, id, parts }) => withApi(function* () {
           const credential = yield* teamOf(sealed);

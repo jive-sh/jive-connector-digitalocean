@@ -6,7 +6,7 @@ import { open, seal } from "jive-abstract-connector";
 import { digitalOceanOAuth } from "../src/oauth";
 import { credentialFor, OFFERED_TYPES } from "../src/component/credential";
 import schema from "../src/component/schema";
-import { ACCESS_TOKEN, CODE, LEAK, OTHER_ACCESS_TOKEN, OTHER_CODE, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
+import { ACCESS_TOKEN, CODE, LEAK, OTHER_ACCESS_TOKEN, OTHER_CODE, REDIRECT_URI, REFRESH_TOKEN, SHARED_CODE, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
 
 /** The component's own functions on an in-memory Convex: the gate in front of DigitalOcean's API, and that API's fake behind it. */
 
@@ -688,6 +688,44 @@ describe("WORKER_SCOPED_POOL", () => {
 });
 
 describe("filesystems", () => {
+  test.each([
+    { name: "refuses a mount granted only on the direct connection", worker: "direct-mount", direct: [RUN, MOUNT], shared: [RUN], missing: MOUNT },
+    { name: "starts with a mount granted only on the shared connection", worker: "shared-mount", direct: [RUN], shared: [RUN, MOUNT] },
+    { name: "refuses to run with a worker grant only on the direct connection", worker: "direct-run", direct: [RUN, MOUNT], shared: [MOUNT], missing: RUN },
+  ])("a shared connection to the same team $name", async ({ worker, direct, shared, missing }) => {
+    process.env["WORKER_SCOPED_POOL"] = SPEC.pool;
+    cloud.shares.push({ ...share });
+    const selected = await action("connection:connectShared", {
+      owner: "sam", uses: [{ organization: ORGANIZATION, reach: [SPEC.pool] }],
+      blob: consent({ code: SHARED_CODE }), requested: OFFERED_TYPES,
+    });
+    expect(selected.status).toBe("connected");
+    expect(selected.connection).not.toBe(connection);
+    expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([
+      { connection, account: { id: "team-uuid" } },
+      { connection: selected.connection, account: { id: "team-uuid" } },
+    ]);
+    await allow(direct);
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+      connection: selected.connection, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: shared,
+    });
+
+    cloud.apiCredentials.clear();
+    const spec = { ...SPEC, name: worker, filesystems: [{ filesystem: MOUNT.instance, path: "/cache" }] };
+    const answer = await action("workers:create", { connection: selected.connection, caller: WORKFLOW, spec });
+    if (missing !== undefined) {
+      expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining(`has no grant of "${missing.permission}"`) });
+      expect(await workerRecords()).toEqual([]);
+      expect(cloud.writes).toEqual([]);
+      expect(cloud.droplets).toHaveLength(0);
+      return;
+    }
+    expect(answer).toMatchObject({ status: "ready", resource: { id: `${SPEC.pool}/${worker}`, state: "starting", machines: 1 } });
+    expect([...cloud.apiCredentials]).toEqual(["shared"]);
+    expect(cloud.droplets).toHaveLength(1);
+    expect(cloud.droplets[0]!.userData.includes("type=volume,source=jive-volume-0,target=/cache")).toBe(true);
+  });
+
   test("a worker mounts a share it may mount, in the share's region and VPC, with NFS to its host and nothing else", async () => {
     await allow([RUN, MOUNT]);
     await allow([ADMINISTER_FILESYSTEMS], "organization:acme");

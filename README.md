@@ -84,12 +84,14 @@ The installing app reads each connection’s enabled `resources` from `connectio
 
 ### Connections and teams
 
-An organization may connect several DigitalOcean teams. `connection:forOrganization` lists one entry per team (its
-account is the team's id and name), and `connection:ofOrganization` refuses when there is more than one, so callers name
-the connection. Each worker records the team whose connection started it. It is read, listed and removed only through that
-connection, and the sweep of one team's connection never touches another team's workers. The removal at a worker's
-deadline and the check of a filesystem's `mount` grant find the connection by that team's id. A worker id is unique per
-organization: starting one already started through another team's connection is refused.
+`connection:forOrganization` lists each connection available to the organization. A direct connection and a shared
+connection can refer to the same DigitalOcean team. When more than one connection is available, `connection:ofOrganization`
+refuses to choose one. Pass the selected connection ID to `workers:create`. The connector uses that connection's
+credential and checks the caller's `run` grant and every filesystem `mount` grant on that same connection.
+
+Each worker record identifies its DigitalOcean team. Only connections for that team can read, list or remove the
+worker. Scheduled removal finds a connection by team ID, and each sweep stays within one team. Worker IDs are unique
+within an organization, so another team cannot start a worker with an ID already in use.
 
 A connection makes no credential for a job (`issue` is `unavailable`). A task's droplet holds only its one-time report
 secret.

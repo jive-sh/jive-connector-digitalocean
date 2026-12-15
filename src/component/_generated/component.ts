@@ -186,6 +186,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      migrateFilesystems: FunctionReference<
+        "mutation",
+        "internal",
+        { connection: string; organization: string },
+        { grants: number; resources: number },
+        Name
+      >;
       offers: FunctionReference<
         "query",
         "internal",
@@ -246,22 +253,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
-    reports: {
-      report: FunctionReference<
-        "action",
-        "internal",
-        {
-          exitCode: number | null;
-          outputBase64: string;
-          secret: string;
-          timedOut: boolean;
-          worker: string;
-        },
-        any,
-        Name
-      >;
-    };
-    volumes: {
+    filesystems: {
       create: FunctionReference<
         "action",
         "internal",
@@ -386,6 +378,21 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    reports: {
+      report: FunctionReference<
+        "action",
+        "internal",
+        {
+          exitCode: number | null;
+          outputBase64: string;
+          secret: string;
+          timedOut: boolean;
+          worker: string;
+        },
+        any,
+        Name
+      >;
+    };
     workers: {
       create: FunctionReference<
         "action",
@@ -397,6 +404,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             command: Array<string>;
             cpus: number;
             environment: Record<string, string>;
+            filesystems: Array<{
+              filesystem: string;
+              path: string;
+              readOnly?: boolean;
+            }>;
             image: string;
             memoryGib: number;
             name: string;
@@ -410,7 +422,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               | { kind: "internet" };
             pool: string;
             timeoutSeconds: number;
-            volumes: Array<{ path: string; volume: string }>;
           };
         },
         | {

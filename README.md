@@ -10,7 +10,7 @@ types:
 - **worker**: one task, run once from its container image on a droplet of its own. The droplet sits behind a Cloud
   Firewall, and Docker narrows the container further to the network its step's kind allows. A worker reports its
   result once, and its droplet is always removed: when it reports, when it fails to start, and at its deadline.
-- **volume**: a DigitalOcean network file share that the workers running at the same time mount.
+- **filesystem**: a DigitalOcean network file share that the workers running at the same time mount.
 
 ## Install it in a Convex app
 
@@ -30,6 +30,7 @@ belong to that mount name, so an app keeps the name it already uses. The tables 
 | --- | --- |
 | `CONNECTION_KEY` | Seals each connection's DigitalOcean tokens. Unset, nothing connects |
 | `WORKER_REPORT_URL` | The HTTPS address of the app's route to `reports:report`, which every worker's droplet posts its result to. Unset, no worker starts |
+| `WORKER_SCOPED_POOL` | Optional exact pool name. Worker calls for this pool limit cleanup and filesystem mounts to that pool. Other pools retain organization-wide cleanup. |
 | `DIGITALOCEAN_API_URL`, `DIGITALOCEAN_OAUTH_URL` | Unset, DigitalOcean's. Tests name fakes on 127.0.0.1; any other address must be HTTPS |
 
 The app must route `WORKER_REPORT_URL` to the component. `example/convex/http.ts` does it in one route, and answers
@@ -44,7 +45,7 @@ created, copied or pasted by hand.
 The package root exports three things the Jive server reads:
 
 - `digitalOceanIdentity` (`src/identity.ts`): the system, its name, and how it connects: one input, `region` (the
-  region workers with no volume run in, a choice of the regions with network file shares), then an `oauth-pkce` step.
+  region workers with no filesystem run in, a choice of the regions with network file shares), then an `oauth-pkce` step.
 - `digitalOceanOAuth` (`src/oauth.ts`): DigitalOcean's authorization endpoint, Jive's client id and the scopes. The
   client is public: DigitalOcean registered it by [dynamic client registration](https://docs.digitalocean.com/reference/api/oauth/)
   with no secret, and its one redirect is the server's `/connectors/oauth/callback`.
@@ -60,15 +61,15 @@ takes each refresh token once. Disconnecting revokes the access token.
 ### What a sign-in asks DigitalOcean for
 
 On the connector's page in the Jive app, every resource type starts unchecked. Checking a type asks
-for everything its permissions need (worker: `run` and `administer`; volume: `mount` and `administer`), and
+for everything its permissions need (worker: `run` and `administer`; filesystem: `mount` and `administer`), and
 `credentialFor({ requested })` turns the checked types into the narrowest set of DigitalOcean OAuth scopes and a
 warning the person reads before signing in:
 
 | Checked | Scopes | Warning |
 | --- | --- | --- |
 | worker | `account:read`, `droplet:create`, `droplet:read`, `droplet:delete`, `firewall:create`, `firewall:read`, `firewall:delete`, `tag:create`, `tag:read`, `tag:delete`, `regions:read`, `sizes:read`, `image:read`, `snapshot:read`, `actions:read`, `vpc:read` | This credential can create, read and delete droplets, Cloud Firewalls and tags in your DigitalOcean team. It can also see your account, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases. |
-| volume | `account:read`, `droplet:read`, `nfs:create`, `nfs:read`, `nfs:update`, `nfs:delete`, `regions:read`, `sizes:read`, `image:read`, `snapshot:read`, `actions:read`, `vpc:read` | This credential can create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. It can also see your account, droplets, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases. |
-| worker and volume | every scope of both rows | This credential can create, read and delete droplets, Cloud Firewalls and tags, and create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. It can also see your account, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases. |
+| filesystem | `account:read`, `droplet:read`, `nfs:create`, `nfs:read`, `nfs:update`, `nfs:delete`, `regions:read`, `sizes:read`, `image:read`, `snapshot:read`, `actions:read`, `vpc:read` | This credential can create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. It can also see your account, droplets, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases. |
+| worker and filesystem | every scope of both rows | This credential can create, read and delete droplets, Cloud Firewalls and tags, and create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. It can also see your account, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases. |
 
 Each type's scopes are the scope of every DigitalOcean endpoint its functions call, as DigitalOcean's
 [OpenAPI spec](https://github.com/digitalocean/openapi) declares it, plus each of those scopes' "Required Scopes" from
@@ -76,8 +77,8 @@ its page under [DigitalOcean's scope reference](https://docs.digitalocean.com/re
 behind each scope are listed beside `SCOPES_OF_TYPE` in `src/component/credential.ts`. The warning is built from the
 scopes, so it never says less than they allow; `test/credential.test.ts` pins every row above.
 
-A worker that mounts a volume lists the team's shares (`nfs:read`). Mounting is the volume type's `mount` permission,
-so that scope comes with checking volume, not worker.
+A worker that mounts a filesystem lists the team's shares (`nfs:read`). Mounting is the filesystem type's `mount` permission,
+so that scope comes with checking filesystem, not worker.
 
 The installing app reads each connection’s enabled `resources` from `connection:forOrganization({ organization })`. It reads `connection:request({ requested, replacing })` to get the scopes and warning. It uses those scopes in the consent link. When replacing a connection, the warning names the enabled types that will lose access. The package still exports `digitalOceanOAuth.scopes`, the union for callers that explicitly request both types.
 
@@ -87,16 +88,43 @@ An organization may connect several DigitalOcean teams. `connection:forOrganizat
 account is the team's id and name), and `connection:ofOrganization` refuses when there is more than one, so callers name
 the connection. Each worker records the team whose connection started it. It is read, listed and removed only through that
 connection, and the sweep of one team's connection never touches another team's workers. The removal at a worker's
-deadline and the check of a volume's `mount` grant find the connection by that team's id. A worker id is unique per
+deadline and the check of a filesystem's `mount` grant find the connection by that team's id. A worker id is unique per
 organization: starting one already started through another team's connection is refused.
 
 A connection makes no credential for a job (`issue` is `unavailable`). A task's droplet holds only its one-time report
 secret.
 
+## Mount filesystems on a worker
+
+A filesystem is a DigitalOcean Network File Storage share. Use `filesystems:get` to check that the share is ready.
+Pass its `<pool>/<name>` ID and an absolute container path in the `workers:create` spec. For example, a compiler can
+read shared inputs and write its cache.
+
+```ts
+const filesystems = [
+  { filesystem: "build/inputs", path: "/mnt/inputs", readOnly: true },
+  { filesystem: "build/cache", path: "/mnt/cache" },
+];
+```
+
+Use `filesystems: []` for a worker without mounts. A mount is writable by default, including when `readOnly` is
+`false`. With `readOnly: true`, Docker's local driver mounts the NFS export with `ro` on the host. Docker mounts
+the volume in the container with `readonly,volume-nocopy` so it skips copying image files into an empty share.
+Other workers can still write through their own writable mounts.
+
+Both modes require the same connection, the worker's `run` permission and a `mount` grant for each filesystem.
+Read-only mode applies to that mount. A holder with `mount` can still request a writable mount.
+DigitalOcean [offers writable access points only](https://docs.digitalocean.com/products/nfs/details/limits/).
+The connector uses the existing [NFS API scopes](https://docs.digitalocean.com/reference/api/scopes/) in either mode.
+
+Choose active shares in one region, all reachable from the first share's first VPC. The worker uses that VPC
+and the host and export path DigitalOcean returns for each share. [NFS client support](https://docs.digitalocean.com/products/nfs/how-to/mount/)
+and TCP port 2049 are required for NFSv4.1.
+
 ## A worker's life
 
 1. `workers:create` checks the spec first. It needs the image reference, environment names and values an env file can
-   carry, a timeout of 1 second to 24 hours, a network policy of addresses (never domains), and for each volume a
+   carry, a timeout of 1 second to 24 hours, a network policy of addresses (never domains), and for each filesystem a
    `mount` grant and a ready share. Any refusal comes before anything is made.
 2. It writes the worker's record: its tag (`jive-worker-<random>`), its creator, its deadline and the sha256 of a
    one-time report secret. Only the hash is kept. The record also schedules the worker's removal for 60 seconds past
@@ -104,7 +132,7 @@ secret.
 3. It creates a Cloud Firewall bound to the worker's tag, so the droplet is covered from its first boot. Nothing comes
    in. Out go HTTPS and DNS for the host (to pull the image and report), NFS (TCP 2049) to each mounted share's
    host, and what the step's kind allows.
-4. It creates the droplet, in the cheapest size with the CPUs and memory asked for. The droplet goes in the volumes'
+4. It creates the droplet, in the cheapest size with the CPUs and memory asked for. The droplet goes in the filesystems'
    region and VPC, or the connection's region, and carries `jive-worker`, the organization's tag and its own tag.
 5. The droplet's boot script (`src/component/bootScript.ts`) does four things. It pulls the image, and mounts each
    share as a Docker NFS volume. It sets the container's network: `--network none` for kind `none`; for `addresses`, a
@@ -128,7 +156,7 @@ A worker's machine (its droplets and its firewall) is removed by any of these, w
 - the report;
 - the removal scheduled at the deadline, which acts through `workers:remove` as the worker's creator, so the grant is
   checked again;
-- the sweep, which every `workers:create`, `get` and `list` call runs first. It removes the machine of each of the
+- the sweep, which `workers:create`, `get` and `list` run. By default it removes the machine of each of the
   organization's workers that has ended or is past its deadline. It also removes every droplet carrying the
   organization's tag that no live worker owns.
 
@@ -137,6 +165,54 @@ removed too. A create that fails at DigitalOcean removes what it made and ends t
 the worker's creator is taken away, the scheduled removal is refused, and the machine waits for the organization's next
 worker call. Give workflows `run` on every worker (`*`) of their pools, so they can read and remove what they start.
 
+### Limit worker cleanup to one pool
+
+Set `WORKER_SCOPED_POOL: "jive-compute-test"` in the existing component's `app.use` environment. Use that exact
+pool in the create spec and list parent, and use `jive-compute-test/<name>` for get and remove. The same connection
+can serve other pools. **Calls for other pools still sweep the whole organization on that team**, as do all calls
+when the setting is absent. Keep test requests within the selected pool. The setting grants no permissions and
+does not restrict separate filesystem operations.
+
+For the selected pool, creation accepts only filesystem IDs in that pool and checks each mount grant. New droplets
+carry a `jive-pool-` tag derived from the organization and pool. Cleanup checks the team, organization and worker ID
+against the record, verifies the droplet's exact name and worker tag, and checks the firewall's name and selectors.
+Reports, deadlines and failed starts use the same checks. A mismatch leaves the machine pending cleanup.
+
+The sweep lists orphan candidates by pool tag and checks both organization and pool tags. It looks up the unique
+worker tag again after listing so it cannot mistake a concurrent start for an orphan. Existing workers keep their
+records and tags. An older droplet without a pool tag needs a matching record for scoped removal. Scoped cleanup
+leaves untagged orphans alone. No worker migration or new OAuth scopes are needed.
+
+## Upgrade from 0.1.2 to 0.2.0
+
+Keep the component mount name, connection IDs and sealing key. The organization owns the installed component.
+DigitalOcean stores the shares under the same names and export paths. The component stores the selected resource
+types and grants. Its worker records contain no mount list.
+
+1. Pause new launches and changes to sign-ins and grants during the cutover. Keep active workers and their
+   report route running. Update callers, organization resource references and pending retry payloads from
+   `volume` to `filesystem`, `volumes:*` to `filesystems:*` and `volumes: [{ volume, path }]` to
+   `filesystems: [{ filesystem, path }]`. Keep existing worker IDs and filesystem IDs.
+2. Install 0.2.0 on the same mount. From a trusted organization mutation, call this once per existing connection.
+   Use the stored owner as `organization` (for a shared connection, `account:<owner>` from the original
+   `connectShared` call). Substitute the actual installed mount for `computeDigitalOcean`.
+
+   ```ts
+   const changed = await ctx.runMutation(
+     components.computeDigitalOcean.connection.migrateFilesystems,
+     { connection, organization },
+   );
+   ```
+
+   The mutation renames only the selected compute type and corresponding grant type in one transaction.
+   It keeps implicit legacy selections implicit and leaves worker-only selections unchanged. It preserves
+   each grant's ID, holder, organization, permission, instance and immutable ID across all shared uses.
+   It never calls DigitalOcean. It returns counts of changed `resources` and `grants`, both zero on a retry.
+   A wrong owner or mixed old and new records cause the mutation to fail without merging access.
+3. Before resuming launches, compare the connection's enabled types from `connection:forOrganization` and
+   the stored grants with the pre-upgrade records. Check each existing share with `filesystems:get` as its
+   authorized holder, and check that unauthorized holders still get refused. Reuse existing IDs on retries.
+   No new share, grant replacement or sign-in is needed.
 
 ## Moving from jive-connector-compute-digitalocean
 
@@ -174,6 +250,18 @@ DigitalOcean lists as required by `droplet:create`, and no longer for `firewall:
 - After changing the component's functions, run `bun run codegen`, which regenerates `src/component/_generated`
   against a local Convex backend. Commit the result.
 - A push to `main` publishes the version in package.json to npm.
+
+## What CI verifies
+
+The GitHub Actions audit runs `bun test`. The component tests use Convex in memory and a fake DigitalOcean API.
+They compare the migrated records, retry an active worker and exercise the grant checks. On the Ubuntu runner,
+Docker registers the generated NFS driver options without connecting to the fake host. Two worker containers
+then use one local Docker volume. The first writes a file with the default mount. The second reads it and
+must get a read-only filesystem error on write.
+
+Live verification still requires two workers on the same existing DigitalOcean share. Confirm the writer's
+file reaches the reader, the reader cannot write, and the host NFS and container mount modes match the request.
+Verify the actual connection and grant records separately after migration.
 
 ## Not checked against DigitalOcean yet
 

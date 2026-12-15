@@ -43,6 +43,7 @@ type Env = {
   readonly DIGITALOCEAN_API_URL: string | undefined;
   readonly DIGITALOCEAN_OAUTH_URL: string | undefined;
   readonly WORKER_REPORT_URL: string | undefined;
+  readonly WORKER_SCOPED_POOL: string | undefined;
 };
 
 /**

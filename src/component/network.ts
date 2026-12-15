@@ -22,17 +22,17 @@ export function refusalOfPolicy(policy: NetworkPolicy): string | null {
 
 /**
  * The droplet's Cloud Firewall. Nothing comes in. Out go the host's own needs (HTTPS to pull the image and report the
- * result, and DNS), NFS to each mounted volume's host, and what the step's kind allows the container: Docker narrows
+ * result, and DNS), NFS to each mounted filesystem's host, and what the step's kind allows the container: Docker narrows
  * the container further on the droplet itself (`dockerNetwork`), so a kind of `none` still lets the host pull.
  */
-export function firewallRules(input: { readonly policy: NetworkPolicy; readonly volumeHosts: ReadonlyArray<string> }): { readonly inbound: ReadonlyArray<FirewallRule>; readonly outbound: ReadonlyArray<FirewallRule> } {
-  const { policy, volumeHosts } = input;
+export function firewallRules(input: { readonly policy: NetworkPolicy; readonly filesystemHosts: ReadonlyArray<string> }): { readonly inbound: ReadonlyArray<FirewallRule>; readonly outbound: ReadonlyArray<FirewallRule> } {
+  const { policy, filesystemHosts } = input;
   const host: Array<FirewallRule> = [
     { protocol: "tcp", ports: "443", addresses: EVERYWHERE },
     { protocol: "udp", ports: "53", addresses: EVERYWHERE },
     { protocol: "tcp", ports: "53", addresses: EVERYWHERE },
   ];
-  const volumes: Array<FirewallRule> = volumeHosts.length === 0 ? [] : [{ protocol: "tcp", ports: "2049", addresses: volumeHosts.map((address) => `${address}/32`) }];
+  const filesystems: Array<FirewallRule> = filesystemHosts.length === 0 ? [] : [{ protocol: "tcp", ports: "2049", addresses: filesystemHosts.map((address) => `${address}/32`) }];
   const container: Array<FirewallRule> = policy.kind === "internet"
     ? [
       { protocol: "tcp", ports: "0", addresses: EVERYWHERE },
@@ -47,7 +47,7 @@ export function firewallRules(input: { readonly policy: NetworkPolicy; readonly 
           { protocol: "udp" as const, ports: String(port), addresses: policy.addresses },
         ]))
       : [];
-  return { inbound: [], outbound: [...host, ...volumes, ...container] };
+  return { inbound: [], outbound: [...host, ...filesystems, ...container] };
 }
 
 /** The bridge a worker's container is on when its kind is `addresses`, so the host's rules can name it. */

@@ -5,11 +5,12 @@ export const USER_DATA_LIMIT = 64 * 1024;
 /** The most of a task's output the report carries: its end. */
 export const OUTPUT_LIMIT = 64 * 1024;
 
-/** A volume as the boot script mounts it: the share's NFS address and the container path. */
-export interface MountedVolume {
+/** A filesystem as the boot script mounts it: the share's NFS address and the container path. */
+export interface MountedFilesystem {
   readonly host: string;
   readonly exportPath: string;
   readonly containerPath: string;
+  readonly readOnly?: boolean;
 }
 
 export interface BootScriptInput {
@@ -17,7 +18,7 @@ export interface BootScriptInput {
   readonly image: string;
   readonly command: ReadonlyArray<string>;
   readonly environment: Readonly<Record<string, string>>;
-  readonly volumes: ReadonlyArray<MountedVolume>;
+  readonly filesystems: ReadonlyArray<MountedFilesystem>;
   readonly network: NetworkPolicy;
   /** Milliseconds since the epoch: past it the container is killed and the worker reported timed out. */
   readonly deadline: number;
@@ -37,7 +38,10 @@ const ALLOWED_FLAGS: Readonly<Record<string, (value: string) => boolean>> = {
   "--cap-drop": (value) => value === "NET_RAW",
   "--security-opt": (value) => value === "no-new-privileges",
   "--network": (value) => value === "none" || value === "jivetask",
-  "--mount": (value) => /^type=volume,source=jive-volume-\d+,target=\/[A-Za-z0-9._/-]+$/.test(value),
+  "--mount": (value) => {
+    const mount = /^type=volume,source=jive-volume-\d+,target=([^,]+)(?:,readonly,volume-nocopy)?$/.exec(value);
+    return mount !== null && validPath(mount[1]!);
+  },
 };
 const FLAGS_WITHOUT_VALUE = new Set(["--rm"]);
 
@@ -49,17 +53,19 @@ const IMAGE = /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d+)?\/)?[a-z0-9]+(?:(?:[
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** A container path: absolute, plain, not the root, and with nothing Docker's `--mount` syntax would read. */
 const CONTAINER_PATH = /^\/[A-Za-z0-9._/-]+$/;
+const validPath = (path: string) =>
+  CONTAINER_PATH.test(path) && !path.split("/").includes("..") && path.replace(/\/+$/, "") !== "";
 
 /** Why a worker's container can't be described safely, or null. */
-export function refusalOfContainer(input: Pick<BootScriptInput, "image" | "environment" | "volumes">): string | null {
+export function refusalOfContainer(input: Pick<BootScriptInput, "image" | "environment" | "filesystems">): string | null {
   if (!IMAGE.test(input.image)) return `"${input.image}" is no image reference`;
   for (const [name, value] of Object.entries(input.environment)) {
     if (!ENVIRONMENT_NAME.test(name)) return `"${name}" is no environment variable name`;
     if (value.includes("\n") || value.includes("\r") || value.includes("\0")) return `the value of ${name} holds a line break or a NUL, which an env file can't carry`;
   }
-  for (const { containerPath } of input.volumes) {
-    if (!CONTAINER_PATH.test(containerPath) || containerPath.split("/").some((part) => part === "..") || containerPath.replace(/\/+$/, "") === "") {
-      return `"${containerPath}" is no path a volume can be mounted at`;
+  for (const { containerPath } of input.filesystems) {
+    if (!validPath(containerPath)) {
+      return `"${containerPath}" is no path a filesystem can be mounted at`;
     }
   }
   return null;
@@ -86,7 +92,10 @@ const base64 = (text: string): string => btoa(String.fromCharCode(...new TextEnc
 
 /** What `docker run` gets: Docker's flags, then the image, then the task's own command, kept apart so only the flags are checked. */
 export function dockerRun(input: BootScriptInput): { readonly flags: ReadonlyArray<string>; readonly image: string; readonly command: ReadonlyArray<string> } {
-  const mounts = input.volumes.flatMap((volume, index) => ["--mount", `type=volume,source=jive-volume-${index},target=${volume.containerPath}`]);
+  // Docker must not populate an empty read-only share with files from the image.
+  const mounts = input.filesystems.flatMap(({ containerPath, readOnly }, index) => [
+    "--mount", `type=volume,source=jive-volume-${index},target=${containerPath}${readOnly ? ",readonly,volume-nocopy" : ""}`,
+  ]);
   return {
     flags: [
       "--rm", "--name", "jive-task", "--env-file", "/run/jive/task.env", "--cap-drop", "NET_RAW", "--security-opt", "no-new-privileges",
@@ -98,7 +107,7 @@ export function dockerRun(input: BootScriptInput): { readonly flags: ReadonlyArr
 }
 
 /**
- * The droplet's user data: a script that pulls the image, mounts the volumes, runs the task once with its network
+ * The droplet's user data: a script that pulls the image, mounts the filesystems, runs the task once with its network
  * narrowed to its kind, and posts its exit code and the end of its output to the report address with the worker's
  * one-time secret. It never runs the container privileged: the run arguments are checked before anything is written.
  */
@@ -110,8 +119,8 @@ export function bootScript(input: BootScriptInput): string {
   if (runRefusal !== null) throw new Error(runRefusal);
   const environment = Object.entries(input.environment).map(([name, value]) => `${name}=${value}`).join("\n");
   const deadlineSeconds = Math.floor(input.deadline / 1000);
-  const volumeLines = input.volumes.map((volume, index) =>
-    `docker volume create --driver local --opt type=nfs4 --opt ${shellQuote(`o=addr=${volume.host},nfsvers=4.1,rw`)} --opt ${shellQuote(`device=:${volume.exportPath}`)} jive-volume-${index} > /dev/null || fail 'a volume could not be mounted'`);
+  const filesystemLines = input.filesystems.map((filesystem, index) =>
+    `docker volume create --driver local --opt type=nfs4 --opt ${shellQuote(`o=addr=${filesystem.host},nfsvers=4.1,${filesystem.readOnly ? "ro" : "rw"}`)} --opt ${shellQuote(`device=:${filesystem.exportPath}`)} jive-volume-${index} > /dev/null || fail 'a filesystem could not be mounted'`);
   const script = [
     "#!/bin/bash",
     "# Written by jive-connector-digitalocean: runs one task, reports it, and the connector then removes this droplet.",
@@ -136,7 +145,7 @@ export function bootScript(input: BootScriptInput): string {
     `remaining=$((DEADLINE - $(date +%s)))`,
     "[ \"$remaining\" -gt 0 ] || { echo 'jive: the deadline passed before the task started' >> \"$LOG\"; report null true; exit 0; }",
     `timeout "$remaining" docker pull ${shellQuote(input.image)} >> "$LOG" 2>&1 || fail 'the image could not be pulled'`,
-    ...volumeLines,
+    ...filesystemLines,
     ...dockerNetwork(input.network).setup.map((line) => `${line} || fail 'the network could not be set up'`),
     `remaining=$((DEADLINE - $(date +%s)))`,
     "[ \"$remaining\" -gt 0 ] || { echo 'jive: the deadline passed while the task was being set up' >> \"$LOG\"; report null true; exit 0; }",

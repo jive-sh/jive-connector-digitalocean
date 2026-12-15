@@ -5,7 +5,7 @@ import { digitalOceanOAuth } from "../src/oauth";
 /** `credentialFor` for every combination of the resource types this connector offers, against literal answers. */
 
 const WORKER = { provider: "compute", resourceType: "worker" };
-const VOLUME = { provider: "compute", resourceType: "volume" };
+const FILESYSTEM = { provider: "compute", resourceType: "filesystem" };
 
 const WORKER_SCOPES = [
   "account:read",
@@ -14,7 +14,7 @@ const WORKER_SCOPES = [
   "tag:create", "tag:read", "tag:delete",
   "regions:read", "sizes:read", "image:read", "snapshot:read", "actions:read", "vpc:read",
 ];
-const VOLUME_SCOPES = [
+const FILESYSTEM_SCOPES = [
   "account:read",
   "droplet:read",
   "nfs:create", "nfs:read", "nfs:update", "nfs:delete",
@@ -39,20 +39,20 @@ describe("credentialFor", () => {
       warning: `This credential can create, read and delete droplets, Cloud Firewalls and tags in your DigitalOcean team. ${SEEN}`,
     },
     {
-      name: "volume",
-      requested: [VOLUME],
-      scopes: VOLUME_SCOPES,
+      name: "filesystem",
+      requested: [FILESYSTEM],
+      scopes: FILESYSTEM_SCOPES,
       warning: "This credential can create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. It can also see your account, droplets, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases.",
     },
     {
-      name: "worker and volume",
-      requested: [WORKER, VOLUME],
+      name: "worker and filesystem",
+      requested: [WORKER, FILESYSTEM],
       scopes: BOTH_SCOPES,
       warning: `This credential can create, read and delete droplets, Cloud Firewalls and tags, and create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. ${SEEN}`,
     },
     {
-      name: "volume and worker, in the other order",
-      requested: [VOLUME, WORKER],
+      name: "filesystem and worker, in the other order",
+      requested: [FILESYSTEM, WORKER],
       scopes: BOTH_SCOPES,
       warning: `This credential can create, read and delete droplets, Cloud Firewalls and tags, and create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. ${SEEN}`,
     },
@@ -68,10 +68,10 @@ describe("credentialFor", () => {
 
   test("asks for the scopes each type needs and no more: the union is exactly both, and neither type alone holds all of it", () => {
     const worker = new Set(credentialFor({ requested: [WORKER] }).request.scopes);
-    const volume = new Set(credentialFor({ requested: [VOLUME] }).request.scopes);
-    expect(new Set(credentialFor({ requested: [WORKER, VOLUME] }).request.scopes)).toEqual(new Set([...worker, ...volume]));
+    const filesystem = new Set(credentialFor({ requested: [FILESYSTEM] }).request.scopes);
+    expect(new Set(credentialFor({ requested: [WORKER, FILESYSTEM] }).request.scopes)).toEqual(new Set([...worker, ...filesystem]));
     expect(worker.has("nfs:read")).toBe(false);
-    expect(volume.has("droplet:create")).toBe(false);
+    expect(filesystem.has("droplet:create")).toBe(false);
   });
 
   test.each([

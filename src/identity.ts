@@ -3,7 +3,7 @@ import { NFS_REGIONS } from "./regions";
 
 /**
  * What the Jive server shows for this connector and how a person connects it: one input, the region workers with no
- * volume run in, then DigitalOcean's consent page (`oauth-pkce`). The server takes the category from the provider the
+ * filesystem run in, then DigitalOcean's consent page (`oauth-pkce`). The server takes the category from the provider the
  * component implements (compute), so it isn't declared here.
  */
 export const digitalOceanIdentity = {

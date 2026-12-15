@@ -20,5 +20,6 @@ export const connector: ReturnType<typeof defineConnector<readonly [typeof compu
     apiUrl: () => checkedUrl("DIGITALOCEAN_API_URL", DIGITALOCEAN_API_URL),
     oauthUrl: () => checkedUrl("DIGITALOCEAN_OAUTH_URL", DIGITALOCEAN_OAUTH_URL),
     reportUrl: () => Option.fromNullishOr(process.env["WORKER_REPORT_URL"]),
+    scopedPool: () => Option.fromNullishOr(process.env["WORKER_SCOPED_POOL"]),
   }),
 });

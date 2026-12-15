@@ -6,7 +6,7 @@ import { cheapestSize } from "../src/component/sizes";
 
 const INPUT: BootScriptInput = {
   workerId: "jive-worker-abc", image: "ghcr.io/open-empires/gate-compile:1.0.0", command: ["compile", "it's"], environment: { STEP: "compile" },
-  volumes: [], network: { kind: "none" }, deadline: Date.parse("2026-12-02T08:00:00Z"), reportUrl: "https://acme.convex.site/jive/worker-report",
+  filesystems: [], network: { kind: "none" }, deadline: Date.parse("2026-12-02T08:00:00Z"), reportUrl: "https://acme.convex.site/jive/worker-report",
   reportSecret: "a".repeat(64),
 };
 
@@ -19,6 +19,10 @@ describe("the container is never privileged", () => {
     { name: "the host's network", flags: ["--network", "host"] },
     { name: "another container's network", flags: ["--network", "container:x"] },
     { name: "a bind mount of the host", flags: ["--mount", "type=bind,source=/,target=/host"] },
+    { name: "an additional mount option", flags: ["--mount", "type=volume,source=jive-volume-0,target=/x,readonly,volume-nocopy,rw"] },
+    { name: "disabling readonly", flags: ["--mount", "type=volume,source=jive-volume-0,target=/x,readonly=false"] },
+    { name: "an unrecognized source", flags: ["--mount", "type=volume,source=other,target=/x,readonly,volume-nocopy"] },
+    { name: "path traversal", flags: ["--mount", "type=volume,source=jive-volume-0,target=/x/../y,readonly,volume-nocopy"] },
     { name: "a -v bind mount", flags: ["-v", "/:/host"] },
     { name: "a seccomp opt-out", flags: ["--security-opt", "seccomp=unconfined"] },
     { name: "the docker socket", flags: ["--mount", "type=volume,source=jive-volume-0,target=/x", "-v", "/var/run/docker.sock:/s"] },
@@ -28,9 +32,9 @@ describe("the container is never privileged", () => {
   });
 
   test.each<NetworkPolicy>([{ kind: "none" }, { kind: "internet" }, { kind: "addresses", addresses: ["10.0.0.0/8"] }])(
-    "writes only allowed flags for a network of $kind, with volumes",
+    "writes only allowed flags for a network of $kind, with filesystems",
     (network) => {
-      const run = dockerRun({ ...INPUT, network, volumes: [{ host: "10.1.1.1", exportPath: "/t/s", containerPath: "/cache" }] });
+      const run = dockerRun({ ...INPUT, network, filesystems: [{ host: "10.1.1.1", exportPath: "/t/s", containerPath: "/cache" }] });
       expect(refusalOfRunFlags(run.flags)).toBeNull();
     },
   );
@@ -46,9 +50,10 @@ describe("the container is never privileged", () => {
     { name: "an image with a quote", input: { image: "alpine'" } },
     { name: "an environment name with a space", input: { environment: { "A B": "x" } } },
     { name: "a value with a line break", input: { environment: { A: "x\nB=y" } } },
-    { name: "a volume at the root", input: { volumes: [{ host: "h", exportPath: "/e", containerPath: "/" }] } },
-    { name: "a volume path climbing out", input: { volumes: [{ host: "h", exportPath: "/e", containerPath: "/a/../b" }] } },
-    { name: "a volume path Docker's mount syntax would split", input: { volumes: [{ host: "h", exportPath: "/e", containerPath: "/a,source=/" }] } },
+    { name: "a filesystem at the root", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/" }] } },
+    { name: "a filesystem path climbing out", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/a/../b" }] } },
+    { name: "a read-only path injecting a mount option", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/input,rw", readOnly: true }] } },
+    { name: "a filesystem path Docker's mount syntax would split", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/a,source=/" }] } },
   ])("refuses $name", ({ input }) => {
     expect(refusalOfContainer({ ...INPUT, ...input })).not.toBeNull();
     expect(() => bootScript({ ...INPUT, ...input })).toThrow();
@@ -56,6 +61,25 @@ describe("the container is never privileged", () => {
 });
 
 describe("the boot script", () => {
+  test.each([{ readOnly: true }, { readOnly: false }])("keeps a trailing slash for readOnly=$readOnly", ({ readOnly }) => {
+    const script = bootScript({ ...INPUT, filesystems: [{ host: "10.1.0.2", exportPath: "/t/s", containerPath: "/mnt/cache/", readOnly }] });
+    expect(script).toContain(`'type=volume,source=jive-volume-0,target=/mnt/cache/${readOnly ? ",readonly,volume-nocopy" : ""}'`);
+  });
+
+  test("each mount has its own access mode in the NFS driver and the container", () => {
+    const script = bootScript({ ...INPUT, filesystems: [
+      { host: "10.1.0.2", exportPath: "/team/input", containerPath: "/input", readOnly: true },
+      { host: "10.1.0.3", exportPath: "/team/cache", containerPath: "/cache" },
+      { host: "10.1.0.4", exportPath: "/team/out", containerPath: "/out", readOnly: false },
+    ] });
+    expect(script).toContain("--opt 'o=addr=10.1.0.2,nfsvers=4.1,ro' --opt 'device=:/team/input' jive-volume-0 ");
+    expect(script).toContain("--opt 'o=addr=10.1.0.3,nfsvers=4.1,rw' --opt 'device=:/team/cache' jive-volume-1 ");
+    expect(script).toContain("--opt 'o=addr=10.1.0.4,nfsvers=4.1,rw' --opt 'device=:/team/out' jive-volume-2 ");
+    expect(script).toContain("'--mount' 'type=volume,source=jive-volume-0,target=/input,readonly,volume-nocopy'");
+    expect(script).toContain("'--mount' 'type=volume,source=jive-volume-1,target=/cache'");
+    expect(script).toContain("'--mount' 'type=volume,source=jive-volume-2,target=/out'");
+  });
+
   test("is a script bash reads, for each kind of network", async () => {
     for (const network of [{ kind: "none" }, { kind: "internet" }, { kind: "addresses", addresses: ["10.0.0.0/8"], ports: [443] }] satisfies Array<NetworkPolicy>) {
       const checked = Bun.spawnSync(["bash", "-n"], { stdin: new TextEncoder().encode(bootScript({ ...INPUT, network })) });
@@ -86,12 +110,12 @@ describe("the boot script", () => {
 describe("the network a step's kind allows", () => {
   test("nothing comes in, for every kind", () => {
     for (const policy of [{ kind: "none" }, { kind: "internet" }, { kind: "addresses", addresses: ["10.0.0.0/8"] }] satisfies Array<NetworkPolicy>) {
-      expect(firewallRules({ policy, volumeHosts: [] }).inbound).toEqual([]);
+      expect(firewallRules({ policy, filesystemHosts: [] }).inbound).toEqual([]);
     }
   });
 
-  test("none: the host may use HTTPS and DNS and reach its volumes' NFS, and the container gets no network", () => {
-    const { outbound } = firewallRules({ policy: { kind: "none" }, volumeHosts: ["10.1.1.1"] });
+  test("none: the host may use HTTPS and DNS and reach its filesystems' NFS, and the container gets no network", () => {
+    const { outbound } = firewallRules({ policy: { kind: "none" }, filesystemHosts: ["10.1.1.1"] });
     expect(outbound.map(({ protocol, ports, addresses }) => `${protocol}:${ports}:${addresses.join(",")}`)).toEqual([
       "tcp:443:0.0.0.0/0,::/0", "udp:53:0.0.0.0/0,::/0", "tcp:53:0.0.0.0/0,::/0", "tcp:2049:10.1.1.1/32",
     ]);

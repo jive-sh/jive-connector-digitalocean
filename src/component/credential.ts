@@ -5,7 +5,7 @@ import { NFS_REGIONS } from "../regions";
 /**
  * What the Jive server brings once DigitalOcean has sent the code to its callback: the code, the PKCE verifier it kept,
  * the redirect the code was issued for, and the person's answers to the connector's inputs (the region workers with no
- * volume run in). The code is exchanged inside the component, so a token first exists there.
+ * filesystem run in). The code is exchanged inside the component, so a token first exists there.
  */
 export interface ConsentBlob {
   readonly code: string;
@@ -104,9 +104,9 @@ type ResourceType = keyof (typeof compute)["resourceTypes"];
  *   (`droplet:delete`), `GET /v2/firewalls` (`firewall:read`), `DELETE /v2/firewalls/{id}` (`firewall:delete`),
  *   `DELETE /v2/tags/{name}` (`tag:delete`). `droplet:create` requires `droplet:read`, `regions:read`, `sizes:read`,
  *   `actions:read`, `image:read`, `snapshot:read` and `vpc:read`; `tag:create` and `tag:delete` require `tag:read`.
- *   A worker that mounts a volume also lists shares (`GET /v2/nfs`, `nfs:read`): mounting is the volume type's `mount`
- *   permission, so that scope comes with `volume`.
- * - `volume` (create, get, list, update, remove): `GET /v2/nfs` (`nfs:read`), `GET /v2/vpcs` (`vpc:read`),
+ *   A worker that mounts a filesystem also lists shares (`GET /v2/nfs`, `nfs:read`): mounting is the filesystem type's `mount`
+ *   permission, so that scope comes with `filesystem`.
+ * - `filesystem` (create, get, list, update, remove): `GET /v2/nfs` (`nfs:read`), `GET /v2/vpcs` (`vpc:read`),
  *   `POST /v2/nfs` and the resize, `POST /v2/nfs/{id}/actions` (`nfs:create`), `DELETE /v2/nfs/{id}` (`nfs:delete`).
  *   `nfs:read` and `nfs:create` require `droplet:read`, `regions:read`, `sizes:read`, `actions:read`, `image:read` and
  *   `snapshot:read`; `nfs:delete` requires those and `nfs:update`.
@@ -120,7 +120,7 @@ const SCOPES_OF_TYPE: Record<ResourceType, ReadonlyArray<Scope>> = {
     { resource: "regions", action: "read" }, { resource: "sizes", action: "read" }, { resource: "image", action: "read" },
     { resource: "snapshot", action: "read" }, { resource: "actions", action: "read" }, { resource: "vpc", action: "read" },
   ],
-  volume: [
+  filesystem: [
     { resource: "account", action: "read" },
     { resource: "nfs", action: "create" }, { resource: "nfs", action: "read" }, { resource: "nfs", action: "update" }, { resource: "nfs", action: "delete" },
     { resource: "droplet", action: "read" }, { resource: "regions", action: "read" }, { resource: "sizes", action: "read" },

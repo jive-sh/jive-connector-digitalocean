@@ -14,6 +14,7 @@ import type * as connector from "../connector.js";
 import type * as credential from "../credential.js";
 import type * as digitalOceanApi_impl from "../digitalOceanApi/impl.js";
 import type * as digitalOceanApi_interface from "../digitalOceanApi/interface.js";
+import type * as filesystems from "../filesystems.js";
 import type * as hashing from "../hashing.js";
 import type * as network from "../network.js";
 import type * as records from "../records.js";
@@ -22,7 +23,7 @@ import type * as signIn_impl from "../signIn/impl.js";
 import type * as signIn_interface from "../signIn/interface.js";
 import type * as sizes from "../sizes.js";
 import type * as system from "../system.js";
-import type * as volumes from "../volumes.js";
+import type * as workerScope from "../workerScope.js";
 import type * as workers from "../workers.js";
 
 import type {
@@ -39,6 +40,7 @@ const fullApi: ApiFromModules<{
   credential: typeof credential;
   "digitalOceanApi/impl": typeof digitalOceanApi_impl;
   "digitalOceanApi/interface": typeof digitalOceanApi_interface;
+  filesystems: typeof filesystems;
   hashing: typeof hashing;
   network: typeof network;
   records: typeof records;
@@ -47,7 +49,7 @@ const fullApi: ApiFromModules<{
   "signIn/interface": typeof signIn_interface;
   sizes: typeof sizes;
   system: typeof system;
-  volumes: typeof volumes;
+  workerScope: typeof workerScope;
   workers: typeof workers;
 }> = anyApi as any;
 

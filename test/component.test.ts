@@ -1,3 +1,4 @@
+import { $ } from "bun";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
@@ -13,23 +14,23 @@ const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": () => import("../src/component/connection"),
   "/convex/workers.ts": () => import("../src/component/workers"),
-  "/convex/volumes.ts": () => import("../src/component/volumes"),
+  "/convex/filesystems.ts": () => import("../src/component/filesystems"),
   "/convex/records.ts": () => import("../src/component/records"),
   "/convex/reports.ts": () => import("../src/component/reports"),
 };
-const ENVIRONMENT = ["CONNECTION_KEY", "WORKER_REPORT_URL", "DIGITALOCEAN_API_URL", "DIGITALOCEAN_OAUTH_URL"] as const;
+const ENVIRONMENT = ["CONNECTION_KEY", "WORKER_REPORT_URL", "WORKER_SCOPED_POOL", "DIGITALOCEAN_API_URL", "DIGITALOCEAN_OAUTH_URL"] as const;
 const before = new Map(ENVIRONMENT.map((name) => [name, process.env[name]]));
 
 const ORGANIZATION = "org-acme";
 const WORKER = { provider: "compute", resourceType: "worker" };
-const VOLUME = { provider: "compute", resourceType: "volume" };
+const FILESYSTEM = { provider: "compute", resourceType: "filesystem" };
 const WORKFLOW = { holder: "workflow:decomp-compile", organization: ORGANIZATION };
 const RUN = { resourceType: "worker", instance: "*", permission: "run" };
-const MOUNT = { resourceType: "volume", instance: "decomp/compiler-cache", permission: "mount" };
-const ADMINISTER_VOLUMES = { resourceType: "volume", instance: "*", permission: "administer" };
+const MOUNT = { resourceType: "filesystem", instance: "decomp/compiler-cache", permission: "mount" };
+const ADMINISTER_FILESYSTEMS = { resourceType: "filesystem", instance: "*", permission: "administer" };
 const SPEC = {
   pool: "decomp", name: "run-1", image: "ghcr.io/open-empires/gate-compile:1.0.0", command: ["compile", "--batch", "20"],
-  environment: { JIVE_STEP: "compile" }, cpus: 4, memoryGib: 8, volumes: [] as Array<{ volume: string; path: string }>,
+  environment: { JIVE_STEP: "compile" }, cpus: 4, memoryGib: 8, filesystems: [] as Array<{ filesystem: string; path: string; readOnly?: boolean }>,
   network: { kind: "none" as const }, timeoutSeconds: 600,
 };
 
@@ -59,6 +60,7 @@ afterAll(() => {
 });
 beforeEach(async () => {
   resetCloud();
+  delete process.env["WORKER_SCOPED_POOL"];
   process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))}`;
   process.env["WORKER_REPORT_URL"] = "https://acme.convex.site/jive/worker-report";
   process.env["DIGITALOCEAN_API_URL"] = `http://127.0.0.1:${server.port}/v2`;
@@ -116,17 +118,17 @@ describe("connecting", () => {
     expect(await query("connection:status", { connection, organization: ORGANIZATION })).toEqual(before);
   });
 
-  test("the shared request names the volume being dropped, then the replacement stores only worker access", async () => {
+  test("the shared request names the filesystem being dropped, then the replacement stores only worker access", async () => {
     const requested = [WORKER];
     const replacing = { connection, organization: ORGANIZATION };
-    await allow([RUN, MOUNT, ADMINISTER_VOLUMES]);
+    await allow([RUN, MOUNT, ADMINISTER_FILESYSTEMS]);
     const offers: ReadonlyArray<{ readonly resourceType: string; readonly label: string }> = await query("connection:offers", {});
-    const volume = offers.find(({ resourceType }) => resourceType === VOLUME.resourceType);
-    expect(volume?.label).toBeTruthy();
+    const filesystem = offers.find(({ resourceType }) => resourceType === FILESYSTEM.resourceType);
+    expect(filesystem?.label).toBeTruthy();
     const { request, warning } = credentialFor({ requested });
     expect(await query("connection:request", { requested, replacing })).toEqual({
       status: "ready", request: { scopes: request.scopes, parameters: {} },
-      warning: `${warning} If you replace this sign-in, you’ll lose access to ${volume?.label}.`,
+      warning: `${warning} If you replace this sign-in, you’ll lose access to ${filesystem?.label}.`,
     });
     expect(await query("connection:request", { requested: [], replacing })).toMatchObject({ status: "refused" });
     cloud.consentScopes = request.scopes.join(" ");
@@ -134,7 +136,7 @@ describe("connecting", () => {
       .toMatchObject({ status: "connected", connection });
     expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, resources: requested }]);
     cloud.failing = "GET /v2/nfs";
-    expect(await create({ volumes: [{ volume: MOUNT.instance, path: "/cache" }] })).toMatchObject({
+    expect(await create({ filesystems: [{ filesystem: MOUNT.instance, path: "/cache" }] })).toMatchObject({
       status: "refused", reason: expect.stringContaining("isn't enabled on this connection"),
     });
     expect(cloud.droplets).toEqual([]);
@@ -417,6 +419,24 @@ describe("a worker's report", () => {
   });
 });
 
+test("unscoped removal deletes the droplet even when it cannot list firewalls", async () => {
+  await allow([RUN]);
+  await create();
+  const [record] = await workerRecords();
+  cloud.writes = [];
+  cloud.failing = "GET /v2/firewalls";
+  const remove = () => action("workers:remove", { connection, caller: WORKFLOW, id: "decomp/run-1" });
+  expect(await remove()).toMatchObject({ status: "refused", reason: expect.stringContaining("list firewalls") });
+  expect(cloud.writes).toEqual([`DELETE /v2/droplets/${record!.dropletId}`]);
+  expect(cloud.droplets).toEqual([]);
+  expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+
+  cloud.failing = undefined;
+  expect(await remove()).toEqual({ status: "removed" });
+  expect(cloud.firewalls).toEqual([]);
+  expect(cloud.tags).toEqual([]);
+});
+
 describe("a worker past its deadline", () => {
   test("has its removal scheduled when it starts, for just after its deadline", async () => {
     await allow([RUN]);
@@ -495,16 +515,188 @@ describe("removing a worker", () => {
   });
 });
 
-describe("volumes", () => {
+const share = {
+  id: "nfs-1", name: "jive-decomp-compiler-cache", region: "atl1", sizeGib: 50, status: "ACTIVE",
+  host: "10.10.0.5", mountPath: "/123456/old-share-uuid", vpcIds: ["vpc-atl1"],
+};
+
+describe("WORKER_SCOPED_POOL", () => {
+  const pool = "jive-compute-test";
+  const id = `${pool}/run-1`;
+  const list = () => action("workers:list", { connection, caller: WORKFLOW, parent: { pool } });
+  const remove = () => action("workers:remove", { connection, caller: WORKFLOW, id });
+  const startWrites = ["POST /v2/tags", "POST /v2/firewalls", "POST /v2/droplets"];
+  const removeWrites = (record: Awaited<ReturnType<typeof workerRecords>>[number]) => [
+    `DELETE /v2/droplets/${record.dropletId}`, `DELETE /v2/firewalls/${record.firewallId}`, `DELETE /v2/tags/${record.tag}`,
+  ];
+
+  beforeEach(async () => {
+    process.env["WORKER_SCOPED_POOL"] = pool;
+    await t.run((ctx) => ctx.db.patch(ctx.db.normalizeId("connections", connection)!, { reach: ["decomp", pool, `${pool}-other`] }));
+    await allow([RUN, { ...RUN, permission: "administer" }, MOUNT]);
+  });
+
+  test("create, retry, get, list and remove leave an expired sibling pool and its firewall and tag intact", async () => {
+    expect(await create({ pool: `${pool}-other` })).toMatchObject({ status: "ready" });
+    const [outside] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(outside!._id, { deadline: Date.now() - 120_000 }));
+    const before = structuredClone({ droplets: cloud.droplets, firewalls: cloud.firewalls, tags: cloud.tags });
+    cloud.writes = [];
+    cloud.dropletQueries = [];
+    expect(await create({ pool })).toMatchObject({ status: "ready" });
+    const active = (await workerRecords()).find((record) => record.worker === id)!;
+    const poolTag = cloud.droplets[1]!.tags.find((tag) => tag.startsWith("jive-pool-"))!;
+    expect(poolTag).toMatch(/^jive-pool-[a-f0-9]{64}$/);
+    expect(cloud.droplets[0]!.tags).not.toContain(poolTag);
+    expect(await create({ pool })).toMatchObject({ status: "ready", resource: { id, machines: 1 } });
+    expect(await get(id)).toMatchObject({ status: "found", resource: { id, machines: 1 } });
+    expect(await list()).toMatchObject({ status: "listed", resources: [{ id, machines: 1 }] });
+    expect(cloud.dropletQueries).toEqual(Array(4).fill([poolTag, active.tag]).flat());
+    expect(cloud.writes).toEqual(startWrites);
+    expect(await remove()).toEqual({ status: "removed" });
+    expect(await remove()).toEqual({ status: "removed" });
+    expect(cloud.writes).toEqual([...startWrites, ...removeWrites(active)]);
+    expect({ droplets: cloud.droplets, firewalls: cloud.firewalls, tags: cloud.tags }).toEqual(before);
+    expect((await workerRecords()).find((record) => record._id === outside!._id)?.machineRemovedAt).toBeNull();
+    // The same configured mount still serves unscoped production calls.
+    await get();
+    expect(cloud.writes).toEqual([...startWrites, ...removeWrites(active), ...removeWrites(outside!)]);
+  });
+
+  test("cleans an ended machine and a proven orphan, leaving active, wrong-organization and legacy droplets alone", async () => {
+    await create({ pool });
+    await create({ pool, name: "ended" });
+    const [active, ended] = await workerRecords();
+    const source = cloud.droplets[0]!;
+    const org = source.tags.find((tag) => tag.startsWith("jive-org-"))!;
+    const scoped = source.tags.find((tag) => tag.startsWith("jive-pool-"))!;
+    expect(cloud.droplets[1]!.tags).toContain(scoped);
+    await t.run((ctx) => ctx.db.patch(ended!._id, { state: "succeeded", endedAt: Date.now() }));
+    const orphan = "jive-worker-aaaaaaaaaaaaaaaaaaaaaaaa";
+    cloud.droplets.push(
+      { ...source, id: 1, name: "unrelated-name", tags: ["jive-worker", org, scoped, orphan] },
+      { ...source, id: 2, tags: ["jive-worker", "jive-org-other", scoped, orphan] },
+      { ...source, id: 3, tags: ["jive-worker", org, orphan] },
+      { ...source, id: 4, tags: ["jive-worker", org, scoped, "jive-pool-other", orphan] },
+    );
+    cloud.writes = [];
+    expect(await get(id)).toMatchObject({ resource: { machines: 1 } });
+    expect(cloud.writes).toEqual([...removeWrites(ended!), "DELETE /v2/droplets/1"]);
+    expect(cloud.droplets.map(({ id }) => id)).toEqual([active!.dropletId!, 2, 3, 4]);
+  });
+
+  test("rechecks the unique tag for a worker inserted after the sweep read its records", async () => {
+    await create({ pool });
+    const [active] = await workerRecords();
+    const source = cloud.droplets[0]!;
+    const tag = "jive-worker-bbbbbbbbbbbbbbbbbbbbbbbb";
+    cloud.beforeDropletList = async () => {
+      cloud.beforeDropletList = undefined;
+      const { _id, _creationTime, ...fields } = active!;
+      await t.run((ctx) => ctx.db.insert("workers", { ...fields, worker: `${pool}/concurrent`, tag, dropletId: null, firewallId: null }));
+      cloud.droplets.push({ ...source, id: 7, name: "concurrent", tags: source.tags.map((one) => one === active!.tag ? tag : one) });
+    };
+    cloud.writes = [];
+    expect(await get(id)).toMatchObject({ status: "found" });
+    expect(cloud.droplets).toHaveLength(2);
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test("refuses even a granted outside share and still requires an explicit grant inside the pool", async () => {
+    cloud.shares.push(share, { ...share, id: "nfs-2", name: `jive-${pool}-cache` });
+    const mount = { filesystem: `${pool}/cache`, path: "/cache", readOnly: true };
+    expect(await create({ pool, filesystems: [{ ...mount, filesystem: MOUNT.instance }] })).toMatchObject({ status: "refused" });
+    expect(await create({ pool, filesystems: [mount] })).toMatchObject({ status: "refused" });
+    expect(await workerRecords()).toEqual([]);
+    expect(cloud.writes).toEqual([]);
+    await allow([RUN, { ...MOUNT, instance: mount.filesystem }]);
+    expect(await create({ pool, filesystems: [mount] })).toMatchObject({ status: "ready" });
+    expect(cloud.writes).toEqual(startWrites);
+    expect(cloud.droplets[0]!.userData).toContain("nfsvers=4.1,ro");
+  });
+
+  test("uses the same guard for scheduled removal, explicit removal and sweep when ownership changes", async () => {
+    await create({ pool });
+    const [record] = await workerRecords();
+    await t.run((ctx) => ctx.db.patch(record!._id, { deadline: Date.now() - 120_000 }));
+    cloud.writes = [];
+    const droplet = cloud.droplets[0]!;
+    const original = droplet.tags;
+    droplet.tags = original.map((tag) => tag === record!.tag ? "jive-worker-cccccccccccccccccccccccc" : tag);
+    await action("records:removeMachine", { tag: record!.tag });
+    expect(await remove()).toMatchObject({ status: "refused" });
+    await get(id);
+    droplet.tags = original;
+    const firewall = cloud.firewalls[0]!;
+    firewall.tags = ["production"];
+    expect(await remove()).toMatchObject({ status: "refused" });
+    firewall.tags = [record!.tag];
+    firewall.name = "production";
+    await list();
+    expect(cloud.writes).toEqual([]);
+    expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+    firewall.name = record!.tag;
+    await action("records:removeMachine", { tag: record!.tag });
+    expect(cloud.writes).toEqual(removeWrites(record!));
+  });
+
+  test("a firewall may include the verified droplet ID but never an additional sibling", async () => {
+    await create({ pool });
+    await create({ pool: "decomp" });
+    const [scoped, sibling] = await workerRecords();
+    const firewall = cloud.firewalls[0]!;
+    // Put the target on the second page. Missing the page would bypass the attachment check.
+    cloud.firewalls.unshift(...Array.from({ length: 200 }, (_, index) => ({
+      ...firewall, id: `other-${index}`, name: `other-${index}`, tags: ["other"],
+    })));
+    firewall.dropletIds = [scoped!.dropletId!, sibling!.dropletId!];
+    cloud.writes = [];
+    expect(await remove()).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+    expect((await workerRecords())[0]!.machineRemovedAt).toBeNull();
+    firewall.dropletIds = [scoped!.dropletId!];
+    expect(await remove()).toEqual({ status: "removed" });
+    expect(cloud.writes).toEqual(removeWrites(scoped!));
+    expect(cloud.droplets.map(({ id }) => id)).toEqual([sibling!.dropletId!]);
+  });
+
+  test("a legacy worker survives retry and its accepted report removes only its verified machine", async () => {
+    delete process.env["WORKER_SCOPED_POOL"];
+    await create({ pool });
+    const [legacy] = await workerRecords();
+    const droplet = cloud.droplets[0]!;
+    const name = droplet.name;
+    process.env["WORKER_SCOPED_POOL"] = pool;
+    cloud.writes = [];
+    expect(await create({ pool })).toMatchObject({ status: "ready", resource: { machines: 1 } });
+    droplet.name = `${name}-other`;
+    expect(await remove()).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+    droplet.name = name;
+    expect(await report(reportOf(droplet))).toEqual({ status: "accepted" });
+    await t.finishAllScheduledFunctions(() => {});
+    expect(cloud.writes).toEqual(removeWrites(legacy!));
+  });
+
+  test("failed creation cleans up only the worker's verified firewall and tag", async () => {
+    cloud.failing = "POST /v2/droplets";
+    expect(await create({ pool })).toMatchObject({ status: "refused" });
+    const [record] = await workerRecords();
+    expect(cloud.writes).toEqual([...startWrites, `DELETE /v2/firewalls/${record!.firewallId}`, `DELETE /v2/tags/${record!.tag}`]);
+    expect(record!.machineRemovedAt).not.toBeNull();
+  });
+});
+
+describe("filesystems", () => {
   test("a worker mounts a share it may mount, in the share's region and VPC, with NFS to its host and nothing else", async () => {
     await allow([RUN, MOUNT]);
-    await allow([ADMINISTER_VOLUMES], "organization:acme");
+    await allow([ADMINISTER_FILESYSTEMS], "organization:acme");
     const admin = { holder: "organization:acme", organization: ORGANIZATION };
-    expect(await action("volumes:create", { connection, caller: admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "nyc2" } }))
+    expect(await action("filesystems:create", { connection, caller: admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "nyc2" } }))
       .toMatchObject({ status: "ready", resource: { id: "decomp/compiler-cache", state: "creating" } });
-    expect(await create({ volumes: [{ volume: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "refused" });
+    expect(await create({ filesystems: [{ filesystem: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "refused" });
     cloud.shares[0]!.status = "ACTIVE";
-    expect(await create({ volumes: [{ volume: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "ready" });
+    expect(await create({ filesystems: [{ filesystem: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "ready" });
     const droplet = cloud.droplets[0]!;
     expect(droplet).toMatchObject({ region: "nyc2", vpcId: "vpc-nyc2" });
     expect(droplet.userData).toContain("o=addr=10.10.0.5,nfsvers=4.1,rw");
@@ -514,27 +706,172 @@ describe("volumes", () => {
 
   test("a worker may not mount a share it has no grant on", async () => {
     await allow([RUN]);
-    cloud.shares.push({ id: "nfs-1", name: "jive-decomp-compiler-cache", region: "atl1", sizeGib: 50, status: "ACTIVE", host: "10.10.0.5", mountPath: "/t/s", vpcIds: ["vpc-atl1"] });
-    expect(await create({ volumes: [{ volume: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "refused" });
+    cloud.shares.push({ ...share });
+    expect(await create({ filesystems: [{ filesystem: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "refused" });
+    expect(await create({ filesystems: [{ filesystem: MOUNT.instance, path: "/cache", readOnly: true }] })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
     expect(cloud.droplets).toEqual([]);
   });
 
   test("grows and is never shrunk, and is removed", async () => {
-    await allow([ADMINISTER_VOLUMES], "organization:acme");
+    await allow([ADMINISTER_FILESYSTEMS], "organization:acme");
     const admin = { connection, caller: { holder: "organization:acme", organization: ORGANIZATION } };
-    await action("volumes:create", { ...admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "atl1" } });
-    expect(await action("volumes:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 40 } })).toMatchObject({ status: "refused" });
-    expect(await action("volumes:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 100 } })).toMatchObject({ status: "inProgress" });
+    await action("filesystems:create", { ...admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "atl1" } });
+    expect(await action("filesystems:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 40 } })).toMatchObject({ status: "refused" });
+    expect(await action("filesystems:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 100 } })).toMatchObject({ status: "inProgress" });
     expect(cloud.shares[0]!.sizeGib).toBe(100);
-    expect(await action("volumes:list", { ...admin, parent: { pool: "decomp" } })).toMatchObject({ status: "listed", resources: [{ id: "decomp/compiler-cache", sizeGib: 100 }] });
-    expect(await action("volumes:remove", { ...admin, id: "decomp/compiler-cache" })).toEqual({ status: "removed" });
+    expect(await action("filesystems:list", { ...admin, parent: { pool: "decomp" } })).toMatchObject({ status: "listed", resources: [{ id: "decomp/compiler-cache", sizeGib: 100 }] });
+    expect(await action("filesystems:remove", { ...admin, id: "decomp/compiler-cache" })).toEqual({ status: "removed" });
     expect(cloud.shares).toEqual([]);
   });
 
   test("a share under DigitalOcean's smallest isn't made", async () => {
-    await allow([ADMINISTER_VOLUMES], "organization:acme");
-    const answer = await action("volumes:create", { connection, caller: { holder: "organization:acme", organization: ORGANIZATION }, spec: { pool: "decomp", name: "small", sizeGib: 10, region: "atl1" } });
+    await allow([ADMINISTER_FILESYSTEMS], "organization:acme");
+    const answer = await action("filesystems:create", { connection, caller: { holder: "organization:acme", organization: ORGANIZATION }, spec: { pool: "decomp", name: "small", sizeGib: 10, region: "atl1" } });
     expect(answer).toMatchObject({ status: "refused" });
     expect(cloud.writes).toEqual([]);
+  });
+});
+
+// Register the actual NFS options without attaching the fake endpoint. Run the generated worker commands
+// on one local Docker volume so the second worker can read the first worker's output.
+test.if(process.env.GITHUB_ACTIONS === "true")("Docker accepts the NFS arguments and enforces worker writes by mount mode", async () => {
+  await allow([RUN, MOUNT]);
+  cloud.shares.push({ ...share });
+  const volume = "jive-ci-" + crypto.randomUUID();
+  const driver = volume + "-nfs";
+  try {
+    for (const mode of [
+      { name: "writer", mount: {}, access: "rw", command: "echo original > /cache/input && cat /cache/input" },
+      { name: "reader", mount: { readOnly: true }, access: "ro",
+        command: "cat /cache/input; if touch /cache/forbidden; then exit 1; fi; test ! -e /cache/forbidden; cat /cache/input" },
+    ]) {
+      expect(await create({
+        name: mode.name, image: "busybox:1.37.0", command: ["sh", "-ec", mode.command],
+        filesystems: [{ filesystem: MOUNT.instance, path: "/cache", ...mode.mount }],
+      })).toMatchObject({ status: "ready" });
+      const lines = cloud.droplets.at(-1)!.userData.split("\n");
+      const register = lines.find((line) => line.startsWith("docker volume create "))!;
+      const run = lines.find((line) => line.includes(" docker run "))!;
+      expect(register).toContain(" jive-volume-0 ");
+      expect(run).toContain("source=jive-volume-0,target=/cache");
+      await $`bash -eu -c ${register.replace("jive-volume-0", driver)}`;
+      const options = await $`docker volume inspect -f '{{.Options.type}} {{.Options.o}} {{.Options.device}}' ${driver}`.text();
+      expect(options.trim()).toBe(`nfs4 addr=${share.host},nfsvers=4.1,${mode.access} :${share.mountPath}`);
+      await $`docker volume rm ${driver}`.quiet();
+      const invocation = run.replace("jive-volume-0", volume).replace("/run/jive/task.env", "/dev/null").replace(' >> "$LOG"', "");
+      const output = await $`bash -eu -c ${"remaining=90; " + invocation}`.text();
+      expect(output).toContain("original");
+      if (mode.access === "ro") expect(output).toContain("Read-only file system");
+    }
+  } finally {
+    await $`docker volume rm ${driver} ${volume}`.quiet().nothrow();
+  }
+}, 180_000);
+
+describe("upgrading a mounted connector in place", () => {
+  const migrate = (args: { connection: string; organization: string }) =>
+    t.mutation(makeFunctionReference<"mutation">("connection:migrateFilesystems"), args);
+  const snapshot = () => t.run(async (ctx) => ({
+    connections: await ctx.db.query("connections").collect(),
+    grants: await ctx.db.query("grants").collect(),
+    uses: await ctx.db.query("connectionUses").collect(),
+    workers: await ctx.db.query("workers").collect(),
+    scheduled: await ctx.db.system.query("_scheduled_functions").collect(),
+  }));
+
+  // Reconstruct the old stored spelling without using the new API to authorize a legacy type.
+  const storeOldNames = (connection: string) => t.run(async (ctx) => {
+    const id = ctx.db.normalizeId("connections", connection)!;
+    const row = (await ctx.db.get(id))!;
+    if (row.resources) await ctx.db.patch(id, {
+      resources: row.resources.map((ref) => ref.resourceType === "filesystem" ? { ...ref, resourceType: "volume" } : ref),
+    });
+    for (const grant of await ctx.db.query("grants").withIndex("by_connection_and_holder", (q) => q.eq("connection", id)).collect()) {
+      if (grant.resourceType === "filesystem") await ctx.db.patch(grant._id, { resourceType: "volume" });
+    }
+  });
+
+  test("preserves credentials, pins, IDs, active workers and retries without creating another share", async () => {
+    cloud.shares.push({ ...share });
+    await allow([RUN, { ...MOUNT, immutableId: share.id }]);
+    await allow([ADMINISTER_FILESYSTEMS], "organization:acme");
+    const filesystems = [{ filesystem: MOUNT.instance, path: "/cache" }];
+    expect(await create({ filesystems })).toMatchObject({ status: "ready" });
+    const body = reportOf(cloud.droplets[0]!);
+    const expected = await snapshot();
+    await storeOldNames(connection);
+    cloud.writes = [];
+    const owner = { connection, organization: ORGANIZATION };
+    expect(await migrate(owner)).toEqual({ grants: 2, resources: 1 });
+    expect(await migrate(owner)).toEqual({ grants: 0, resources: 0 });
+    expect(await snapshot()).toEqual(expected);
+    expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, resources: [WORKER, FILESYSTEM] }]);
+    expect(await action("filesystems:get", { connection, caller: WORKFLOW, id: MOUNT.instance }))
+      .toMatchObject({ status: "found", resource: { id: MOUNT.instance } });
+    expect(await action("filesystems:remove", { connection, caller: WORKFLOW, id: MOUNT.instance })).toMatchObject({ status: "refused" });
+    expect(await create({ filesystems })).toMatchObject({ status: "ready", resource: { id: "decomp/run-1" } });
+    expect(cloud.droplets).toHaveLength(1);
+    expect(cloud.writes).toEqual([]);
+    expect(await create({ name: "reader", filesystems: [{ ...filesystems[0]!, readOnly: true }] })).toMatchObject({ status: "ready" });
+    const script = cloud.droplets.at(-1)!.userData;
+    expect(script).toContain("--opt 'o=addr=10.10.0.5,nfsvers=4.1,ro' --opt 'device=:/123456/old-share-uuid'");
+    expect(script).toContain("'--mount' 'type=volume,source=jive-volume-0,target=/cache,readonly,volume-nocopy'");
+    expect(cloud.shares).toEqual([share]);
+    expect(cloud.writes.filter((call) => call.includes("/nfs"))).toEqual([]);
+    expect(await report(body)).toEqual({ status: "accepted" });
+  });
+
+  test.each([
+    { name: "implicit legacy selection", implicit: true, status: "found" },
+    { name: "worker-only selection with a dormant grant", implicit: false, status: "refused" },
+  ])("retains the $name", async ({ implicit, status }) => {
+    await allow([RUN, MOUNT]);
+    cloud.shares.push({ ...share });
+    await t.run((ctx) => ctx.db.patch(ctx.db.normalizeId("connections", connection)!, { resources: implicit ? undefined : [WORKER] }));
+    const expected = await snapshot();
+    await storeOldNames(connection);
+    expect(await migrate({ connection, organization: ORGANIZATION })).toEqual({ resources: 0, grants: 1 });
+    expect(await snapshot()).toEqual(expected);
+    expect(await action("filesystems:get", { connection, caller: WORKFLOW, id: MOUNT.instance })).toMatchObject({ status });
+  });
+
+  test("only the shared owner can migrate all uses, preserving separate reach and grants on the same holder", async () => {
+    const uses = [{ organization: "org-a", reach: ["decomp"] }, { organization: "org-b", reach: ["other"] }];
+    const shared = await action("connection:connectShared", { owner: "sam", uses, blob: consent({}), requested: OFFERED_TYPES });
+    expect(shared.status).toBe("connected");
+    for (const { organization } of uses) {
+      await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+        connection: shared.connection, organization, holder: WORKFLOW.holder,
+        grants: [organization === "org-a" ? MOUNT : ADMINISTER_FILESYSTEMS],
+      });
+    }
+    await allow([MOUNT]);
+    await storeOldNames(connection);
+    const expected = await snapshot();
+    await storeOldNames(shared.connection);
+    const before = await snapshot();
+    await expect(migrate({ connection: shared.connection, organization: "org-a" })).rejects.toThrow();
+    expect(await snapshot()).toEqual(before);
+    expect(await migrate({ connection: shared.connection, organization: "account:sam" })).toEqual({ resources: 1, grants: 2 });
+    expect(await snapshot()).toEqual(expected);
+    cloud.shares.push({ ...share });
+    for (const { organization } of uses) {
+      expect(await action("filesystems:get", { connection: shared.connection, caller: { ...WORKFLOW, organization }, id: MOUNT.instance }))
+        .toMatchObject({ status: organization === "org-a" ? "found" : "refused" });
+    }
+  });
+
+  test("refuses to merge mixed grants and never exposes the old type", async () => {
+    await allow([MOUNT]);
+    await storeOldNames(connection);
+    await allow([ADMINISTER_FILESYSTEMS], "another-holder");
+    const before = await snapshot();
+    await expect(migrate({ connection, organization: ORGANIZATION })).rejects.toThrow();
+    expect(await snapshot()).toEqual(before);
+    const legacy = { provider: "compute", resourceType: "volume" };
+    expect(await query("connection:request", { requested: [legacy] })).toMatchObject({ status: "refused" });
+    await expect(allow([{ ...MOUNT, resourceType: "volume" }])).rejects.toThrow();
+    expect(await query("connection:offers", {})).toEqual([expect.objectContaining(WORKER), expect.objectContaining(FILESYSTEM)]);
   });
 });

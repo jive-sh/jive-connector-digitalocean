@@ -50,6 +50,7 @@ export interface FirewallRule {
 export interface Firewall {
   readonly id: string;
   readonly name: string;
+  readonly tags: ReadonlyArray<string>;
   readonly dropletIds: ReadonlyArray<number>;
 }
 
@@ -84,7 +85,7 @@ export interface IDigitalOceanApi {
   }): Effect.fn.Return<Droplet, DigitalOceanRequestFailed>;
   getDroplet(input: { readonly token: string; readonly id: number }): Effect.fn.Return<Option.Option<Droplet>, DigitalOceanRequestFailed>;
   /** Every droplet carrying the tag. */
-  dropletsTagged(input: { readonly token: string; readonly tag: string }): Effect.fn.Return<ReadonlyArray<Droplet>, DigitalOceanRequestFailed>;
+  dropletsTagged(input: { readonly token: string; readonly tag: string; readonly allPages?: boolean }): Effect.fn.Return<ReadonlyArray<Droplet>, DigitalOceanRequestFailed>;
   /** Succeeds when the droplet is gone, already gone included. */
   deleteDroplet(input: { readonly token: string; readonly id: number }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   createFirewall(input: {
@@ -95,7 +96,7 @@ export interface IDigitalOceanApi {
     readonly inbound: ReadonlyArray<FirewallRule>;
     readonly outbound: ReadonlyArray<FirewallRule>;
   }): Effect.fn.Return<Firewall, DigitalOceanRequestFailed>;
-  firewalls(token: string): Effect.fn.Return<ReadonlyArray<Firewall>, DigitalOceanRequestFailed>;
+  firewalls(input: { readonly token: string; readonly allPages: boolean }): Effect.fn.Return<ReadonlyArray<Firewall>, DigitalOceanRequestFailed>;
   /** Succeeds when the firewall is gone, already gone included. */
   deleteFirewall(input: { readonly token: string; readonly id: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   /** Makes a tag. A firewall can only name a tag that exists, and a worker's own tag is new. */

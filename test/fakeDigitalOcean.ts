@@ -28,6 +28,7 @@ export interface FakeDroplet {
 export interface FakeFirewall {
   id: string;
   name: string;
+  dropletIds: number[];
   tags: Array<string>;
   inbound: Array<any>;
   outbound: Array<any>;
@@ -58,6 +59,8 @@ export const cloud = {
   failingSecret: undefined as string | undefined,
   /** Every call that would change something, as "METHOD path". */
   writes: [] as Array<string>,
+  dropletQueries: [] as Array<string | null>,
+  beforeDropletList: undefined as (() => Promise<void>) | undefined,
   nextId: 1000,
 };
 
@@ -65,6 +68,8 @@ export const cloud = {
 export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [] as Array<FakeFirewall>, shares: [] as Array<FakeShare>, tags: [] as Array<string> };
 
 export function resetCloud(): void {
+  cloud.dropletQueries = [];
+  cloud.beforeDropletList = undefined;
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
   Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, consentScopes: digitalOceanOAuth.scopes.join(" "), shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
@@ -91,6 +96,8 @@ async function api(request: Request, path: string): Promise<Response> {
   if (method !== "GET") cloud.writes.push(call);
   if (cloud.failing !== undefined && call.includes(cloud.failing)) return Response.json({ message: `${LEAK}${cloud.failingSecret ?? ""}` }, { status: 500 });
   const url = new URL(request.url);
+  const perPage = Number(url.searchParams.get("per_page") ?? "200");
+  const offset = (Number(url.searchParams.get("page") ?? "1") - 1) * perPage;
   if (call === "GET /v2/account") return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: "team-uuid", name: "Acme" } } });
   if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES });
   if (call === "GET /v2/vpcs") return Response.json({ vpcs: VPCS });
@@ -102,7 +109,10 @@ async function api(request: Request, path: string): Promise<Response> {
   }
   if (call === "GET /v2/droplets") {
     const tag = url.searchParams.get("tag_name");
-    return Response.json({ droplets: team.droplets.filter(({ tags }) => tag === null || tags.includes(tag)).map(dropletJson) });
+    cloud.dropletQueries.push(tag);
+    await cloud.beforeDropletList?.();
+    const matching = team.droplets.filter(({ tags }) => tag === null || tags.includes(tag));
+    return Response.json({ droplets: matching.slice(offset, offset + perPage).map(dropletJson) });
   }
   const droplet = path.match(/^\/v2\/droplets\/(\d+)$/);
   if (droplet !== null) {
@@ -128,11 +138,14 @@ async function api(request: Request, path: string): Promise<Response> {
     // Like DigitalOcean (as the connector reads it): a firewall may only name tags that exist.
     const missing = (body.tags ?? []).find((tag: string) => !team.tags.includes(tag));
     if (missing !== undefined) return Response.json({ id: "unprocessable_entity", message: `tag ${missing} not found` }, { status: 422 });
-    const firewall: FakeFirewall = { id: `fw-${cloud.nextId++}`, name: body.name, tags: body.tags ?? [], inbound: body.inbound_rules, outbound: body.outbound_rules };
+    const firewall: FakeFirewall = { id: `fw-${cloud.nextId++}`, name: body.name, tags: body.tags ?? [], dropletIds: [], inbound: body.inbound_rules, outbound: body.outbound_rules };
     team.firewalls.push(firewall);
     return Response.json({ firewall: { id: firewall.id, name: firewall.name, droplet_ids: [] } }, { status: 202 });
   }
-  if (call === "GET /v2/firewalls") return Response.json({ firewalls: team.firewalls.map(({ id, name }) => ({ id, name, droplet_ids: [] })) });
+  if (call === "GET /v2/firewalls") {
+    const page = team.firewalls.slice(offset, offset + perPage);
+    return Response.json({ firewalls: page.map(({ id, name, tags, dropletIds }) => ({ id, name, tags, droplet_ids: dropletIds })) });
+  }
   const firewall = path.match(/^\/v2\/firewalls\/([^/]+)$/);
   if (firewall !== null && method === "DELETE") {
     const before = team.firewalls.length;

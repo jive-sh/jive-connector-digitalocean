@@ -1,6 +1,6 @@
 import { Effect, Layer, Option, Schema, pipe } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
-import { DigitalOceanApi, DigitalOceanRequestFailed, type Droplet, type FirewallRule, type IDigitalOceanApi, type Share } from "./interface";
+import { DigitalOceanApi, DigitalOceanRequestFailed, type Droplet, type Firewall, type FirewallRule, type IDigitalOceanApi, type Share } from "./interface";
 
 export const DIGITALOCEAN_API_URL = "https://api.digitalocean.com/v2";
 
@@ -21,7 +21,13 @@ const DropletShape = Schema.Struct({
 });
 const DropletReply = Schema.Struct({ droplet: DropletShape });
 const DropletsReply = Schema.Struct({ droplets: Schema.Array(DropletShape) });
-const FirewallShape = Schema.Struct({ id: Schema.String, name: Schema.String, droplet_ids: Schema.NullOr(Schema.Array(Schema.Number)) });
+const FirewallShape = Schema.Struct({
+  id: Schema.String, name: Schema.String, droplet_ids: Schema.NullOr(Schema.Array(Schema.Number)),
+  tags: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.String))),
+});
+const firewallOf = (firewall: typeof FirewallShape.Type) => ({
+  id: firewall.id, name: firewall.name, tags: firewall.tags ?? [], dropletIds: firewall.droplet_ids ?? [],
+});
 const FirewallReply = Schema.Struct({ firewall: FirewallShape });
 const FirewallsReply = Schema.Struct({ firewalls: Schema.Array(FirewallShape) });
 const ShareShape = Schema.Struct({
@@ -130,11 +136,16 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     return Option.map(found, ({ droplet }) => dropletOf(droplet));
   }
 
-  *dropletsTagged({ token, tag }: { readonly token: string; readonly tag: string }) {
-    const { droplets } = yield* this.required({
-      token, purpose: `list the droplets tagged "${tag}"`, request: this.get(`/droplets?tag_name=${encodeURIComponent(tag)}&per_page=${PER_PAGE}`), schema: DropletsReply,
-    });
-    return droplets.map(dropletOf);
+  *dropletsTagged({ token, tag, allPages }: Parameters<IDigitalOceanApi["dropletsTagged"]>[0]) {
+    const result: Droplet[] = [];
+    for (let page = 1; ; page++) {
+      const { droplets } = yield* this.required({
+        token, purpose: `list the droplets tagged "${tag}"`,
+        request: this.get(`/droplets?tag_name=${encodeURIComponent(tag)}&per_page=${PER_PAGE}&page=${page}`), schema: DropletsReply,
+      });
+      result.push(...droplets.map(dropletOf));
+      if (!allPages || droplets.length < PER_PAGE) return result;
+    }
   }
 
   *deleteDroplet({ token, id }: { readonly token: string; readonly id: number }) {
@@ -145,7 +156,7 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     const { token, name, tags, inbound, outbound } = input;
     const body = { name, tags, inbound_rules: inbound.map(ruleOf("sources")), outbound_rules: outbound.map(ruleOf("destinations")) };
     const { firewall } = yield* this.required({ token, purpose: `create the firewall "${name}"`, request: this.post("/firewalls", body), schema: FirewallReply });
-    return { id: firewall.id, name: firewall.name, dropletIds: firewall.droplet_ids ?? [] };
+    return firewallOf(firewall);
   }
 
   *createTag({ token, name }: { readonly token: string; readonly name: string }) {
@@ -156,9 +167,15 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     yield* this.deleted({ token, purpose: `delete the tag "${name}"`, request: this.delete(`/tags/${encodeURIComponent(name)}`) });
   }
 
-  *firewalls(token: string) {
-    const { firewalls } = yield* this.required({ token, purpose: "list firewalls", request: this.get(`/firewalls?per_page=${PER_PAGE}`), schema: FirewallsReply });
-    return firewalls.map((f) => ({ id: f.id, name: f.name, dropletIds: f.droplet_ids ?? [] }));
+  *firewalls({ token, allPages }: Parameters<IDigitalOceanApi["firewalls"]>[0]) {
+    const result: Firewall[] = [];
+    for (let page = 1; ; page++) {
+      const { firewalls } = yield* this.required({
+        token, purpose: "list firewalls", request: this.get(`/firewalls?per_page=${PER_PAGE}&page=${page}`), schema: FirewallsReply,
+      });
+      result.push(...firewalls.map(firewallOf));
+      if (!allPages || firewalls.length < PER_PAGE) return result;
+    }
   }
 
   *deleteFirewall({ token, id }: { readonly token: string; readonly id: string }) {

@@ -378,11 +378,12 @@ export function digitalOceanSystem(input: {
     const api = yield* DigitalOceanApi;
     const target = { token: token.accessToken, id: shareId, region };
     const found = yield* api.getShare(target);
-    if (Option.isNone(found) || found.value.status === "DELETED") return { status: "missing" as const };
+    if (Option.isNone(found)) return { status: "missing" as const };
     const share = found.value;
     if (share.id !== shareId || share.name !== shareName(id) || share.region !== region) {
       return refused("DigitalOcean did not return the recorded share identity");
     }
+    if (share.status === "DELETED") return { status: "missing" as const };
     return { share, target };
   }
   const create = ({ ctx, connection, caller, token, spec, boundPool }: Call & { readonly spec: WorkerSpec; readonly boundPool?: string }) =>
@@ -553,11 +554,10 @@ export function digitalOceanSystem(input: {
           if ("status" in found) return found;
           const api = yield* DigitalOceanApi;
           yield* api.deleteShare(found.target);
-          const remaining = yield* api.getShare(found.target);
-          if (Option.isSome(remaining) && (remaining.value.id !== found.target.id || remaining.value.status !== "DELETED")) {
-            return refused("DigitalOcean has not confirmed removal of the recorded share");
-          }
-          return { status: "removed" as const };
+          const remaining = yield* exactShare(input);
+          return "status" in remaining && remaining.status === "missing"
+            ? { status: "removed" as const }
+            : refused("DigitalOcean has not confirmed removal of the recorded share");
         }),
         create: ({ token: credential, spec }) => withApi(function* () {
           const api = yield* DigitalOceanApi;

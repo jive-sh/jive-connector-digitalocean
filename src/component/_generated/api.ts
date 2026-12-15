@@ -19,6 +19,7 @@ import type * as hashing from "../hashing.js";
 import type * as network from "../network.js";
 import type * as records from "../records.js";
 import type * as reports from "../reports.js";
+import type * as scopedCompute from "../scopedCompute.js";
 import type * as signIn_impl from "../signIn/impl.js";
 import type * as signIn_interface from "../signIn/interface.js";
 import type * as sizes from "../sizes.js";
@@ -45,6 +46,7 @@ const fullApi: ApiFromModules<{
   network: typeof network;
   records: typeof records;
   reports: typeof reports;
+  scopedCompute: typeof scopedCompute;
   "signIn/impl": typeof signIn_impl;
   "signIn/interface": typeof signIn_interface;
   sizes: typeof sizes;

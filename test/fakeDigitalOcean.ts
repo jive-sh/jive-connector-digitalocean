@@ -72,6 +72,7 @@ export const cloud = {
   afterDropletCreate: undefined as (() => Promise<void>) | undefined,
   beforeShareCreate: undefined as (() => void) | undefined,
   existingShareReplyStatus: 409,
+  shareReadback: undefined as FakeShare | undefined,
   nextId: 1000,
 };
 
@@ -89,6 +90,7 @@ export function resetCloud(): void {
   cloud.afterDropletCreate = undefined;
   cloud.beforeShareCreate = undefined;
   cloud.existingShareReplyStatus = 409;
+  cloud.shareReadback = undefined;
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
   Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, consentScopes: digitalOceanOAuth.scopes.join(" "), shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
@@ -204,7 +206,7 @@ async function api(request: Request, path: string): Promise<Response> {
     const found = team.shares.find((candidate) => candidate.id === share[1] && (region === null || candidate.region === region));
     if (found === undefined) return Response.json({ message: "not found" }, { status: 404 });
     if (method === "DELETE") { team.shares = team.shares.filter((s) => s !== found); return new Response(null, { status: 204 }); }
-    return Response.json({ share: shareJson(found) });
+    return Response.json({ share: shareJson(cloud.shareReadback ?? found) });
   }
   return Response.json({ message: `no fake for ${call}` }, { status: 418 });
 }

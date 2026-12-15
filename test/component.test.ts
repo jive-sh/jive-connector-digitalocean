@@ -1336,11 +1336,34 @@ describe("scoped filesystem proof", () => {
     expect(await action("filesystems:removeExact", target(created.shareId))).toMatchObject({ status: "refused" });
     expect(cloud.apiCredentials.size).toBe(0);
     await allow([grant], admin.holder);
+    cloud.shareReadback = { ...foreignShare, status: "DELETED" };
+    expect(await action("filesystems:getExact", target(created.shareId))).toMatchObject({ status: "refused" });
+    expect(await action("filesystems:removeExact", target(created.shareId))).toMatchObject({ status: "refused" });
+    expect(cloud.shares).toEqual([original!]);
+    cloud.shareReadback = undefined;
     cloud.shares = [{ ...foreignShare }];
     expect(await action("filesystems:getExact", target(created.shareId))).toEqual({ status: "missing" });
     expect(await action("filesystems:removeExact", target(created.shareId))).toEqual({ status: "missing" });
     expect(cloud.shares).toEqual([foreignShare]);
     expect(cloud.writes).toEqual(["POST /v2/nfs"]);
+  });
+
+  test("refuses the receipt on a second connection to the same team even with an exact grant", async () => {
+    const { shareId } = await createFresh();
+    const shared = await action("connection:connectShared", {
+      owner: "sam", uses: [{ organization: ORGANIZATION, reach: [pool] }],
+      blob: consent({ code: SHARED_CODE }), requested: OFFERED_TYPES,
+    });
+    expect(shared.status).toBe("connected");
+    await t.mutation(makeFunctionReference<"mutation">("connection:allow"), {
+      connection: shared.connection, organization: ORGANIZATION, holder: admin.holder, grants: [{ ...grant, immutableId: shareId }],
+    });
+    cloud.apiCredentials.clear();
+    const targetOnShared = { ...target(shareId), connection: shared.connection };
+    expect(await action("filesystems:getExact", targetOnShared)).toMatchObject({ status: "refused" });
+    expect(await action("filesystems:removeExact", targetOnShared)).toMatchObject({ status: "refused" });
+    expect(cloud.apiCredentials.size).toBe(0);
+    expect(cloud.shares).toHaveLength(1);
   });
 
   test("reads the bound worker's exact region and VPC and only deletes the recorded share", async () => {

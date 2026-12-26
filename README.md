@@ -4,7 +4,7 @@ The Jive connector for DigitalOcean. A person signs in once per DigitalOcean tea
 tasks on DigitalOcean machines and keep files between them, without anyone creating, copying or pasting a token.
 
 It is a Convex component, `computeDigitalocean`, that implements the compute provider (`ComputeComponentApi` from
-[jive-abstract-resource-provider-compute](https://github.com/jive-sh/jive-abstract-resource-provider-compute)), which has two resource
+[jive-resource-provider-compute](https://github.com/jive-sh/jive-resource-provider-compute)), which has two resource
 types:
 
 - **worker**: one task, run once from its container image on a droplet of its own. The droplet sits behind a Cloud

@@ -2,7 +2,7 @@ import { makeFunctionReference } from "convex/server";
 import { v, type Infer } from "convex/values";
 import { Effect, pipe } from "effect";
 import type { SystemFailure } from "jive-abstract-connector";
-import { workerState } from "jive-abstract-resource-provider-compute";
+import { workerState } from "jive-resource-provider-compute";
 import { connector, system } from "./connector";
 import { DEADLINE_GRACE_MS, hasEnded } from "./workerScope";
 import type { Doc, Id } from "./_generated/dataModel";

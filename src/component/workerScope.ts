@@ -1,5 +1,5 @@
 import { Effect, Option } from "effect";
-import { compute } from "jive-abstract-resource-provider-compute";
+import { compute } from "jive-resource-provider-compute";
 import type { Doc } from "./_generated/dataModel";
 import { DigitalOceanRequestFailed, type Droplet, type Firewall } from "./digitalOceanApi/interface";
 import { sha256Hex } from "./hashing";

@@ -3,7 +3,7 @@ import type { Infer } from "convex/values";
 import { Effect, Option, Result, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import type { ConnectorSystem, SystemCall, SystemCtx, SystemFailure } from "jive-abstract-connector";
-import { compute } from "jive-abstract-resource-provider-compute";
+import { compute } from "jive-resource-provider-compute";
 import type { Doc } from "./_generated/dataModel";
 import { bootScript, refusalOfContainer, type MountedFilesystem } from "./bootScript";
 import { blobOfCredential, consentOfBlob, credentialFor, credentialOfBlob, OFFERED_TYPES, resourcesCoveredBy, type DigitalOceanCredential, type SealedCredential } from "./credential";

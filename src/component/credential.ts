@@ -1,5 +1,5 @@
 import { Option, Schema } from "effect";
-import type { compute } from "jive-abstract-resource-provider-compute";
+import type { compute } from "jive-resource-provider-compute";
 import { NFS_REGIONS } from "../regions";
 
 /**

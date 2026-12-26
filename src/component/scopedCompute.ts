@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { defineProvider } from "jive-abstract-connector";
-import { compute } from "jive-abstract-resource-provider-compute";
+import { compute } from "jive-resource-provider-compute";
 
 const missing = v.object({ status: v.literal("missing") });
 const refused = v.object({ status: v.literal("refused"), reason: v.string() });

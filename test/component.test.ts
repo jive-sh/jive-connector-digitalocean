@@ -1628,4 +1628,16 @@ describe("upgrading a mounted connector in place", () => {
     await expect(allow([{ ...MOUNT, resourceType: "volume" }])).rejects.toThrow();
     expect(await query("connection:offers", {})).toEqual([expect.objectContaining(WORKER), expect.objectContaining(FILESYSTEM)]);
   });
+
+  test("connection.schema describes the compute provider and its worker and filesystem resource types", async () => {
+    expect(await query("connection:schema", {})).toEqual([
+      expect.objectContaining({
+        provider: "compute",
+        resourceTypes: [
+          expect.objectContaining({ name: "worker", module: "workers" }),
+          expect.objectContaining({ name: "filesystem", module: "filesystems" }),
+        ],
+      }),
+    ]);
+  });
 });

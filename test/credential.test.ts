@@ -10,26 +10,60 @@ const FILESYSTEM = { provider: "compute", resourceType: "filesystem" };
 
 const WORKER_SCOPES = [
   "account:read",
-  "droplet:create", "droplet:read", "droplet:delete",
-  "firewall:create", "firewall:read", "firewall:delete",
-  "tag:create", "tag:read", "tag:delete",
-  "regions:read", "sizes:read", "image:read", "snapshot:read", "actions:read", "vpc:read",
+  "droplet:create",
+  "droplet:read",
+  "droplet:delete",
+  "firewall:create",
+  "firewall:read",
+  "firewall:delete",
+  "tag:create",
+  "tag:read",
+  "tag:delete",
+  "regions:read",
+  "sizes:read",
+  "image:read",
+  "snapshot:read",
+  "actions:read",
+  "vpc:read",
 ];
 const FILESYSTEM_SCOPES = [
   "account:read",
   "droplet:read",
-  "nfs:create", "nfs:read", "nfs:update", "nfs:delete",
-  "regions:read", "sizes:read", "image:read", "snapshot:read", "actions:read", "vpc:read",
+  "nfs:create",
+  "nfs:read",
+  "nfs:update",
+  "nfs:delete",
+  "regions:read",
+  "sizes:read",
+  "image:read",
+  "snapshot:read",
+  "actions:read",
+  "vpc:read",
 ];
 const BOTH_SCOPES = [
   "account:read",
-  "droplet:create", "droplet:read", "droplet:delete",
-  "firewall:create", "firewall:read", "firewall:delete",
-  "tag:create", "tag:read", "tag:delete",
-  "nfs:create", "nfs:read", "nfs:update", "nfs:delete",
-  "regions:read", "sizes:read", "image:read", "snapshot:read", "actions:read", "vpc:read",
+  "droplet:create",
+  "droplet:read",
+  "droplet:delete",
+  "firewall:create",
+  "firewall:read",
+  "firewall:delete",
+  "tag:create",
+  "tag:read",
+  "tag:delete",
+  "nfs:create",
+  "nfs:read",
+  "nfs:update",
+  "nfs:delete",
+  "regions:read",
+  "sizes:read",
+  "image:read",
+  "snapshot:read",
+  "actions:read",
+  "vpc:read",
 ];
-const SEEN = "It can also see your account, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases.";
+const SEEN =
+  "It can also see your account, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases.";
 
 describe("credentialFor", () => {
   test.each([
@@ -43,7 +77,8 @@ describe("credentialFor", () => {
       name: "filesystem",
       requested: [FILESYSTEM],
       scopes: FILESYSTEM_SCOPES,
-      warning: "This credential can create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. It can also see your account, droplets, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases.",
+      warning:
+        "This credential can create, read, change and delete network file shares, their snapshots and access points in your DigitalOcean team. It can also see your account, droplets, regions, droplet sizes, images, snapshots, recent actions and VPC networks; it can't see or change anything else, such as billing, DNS, Spaces or databases.",
     },
     {
       name: "worker and filesystem",
@@ -77,9 +112,21 @@ describe("credentialFor", () => {
 
   test.each([
     { name: "nothing requested", requested: [], message: "credentialFor needs at least one requested resource type" },
-    { name: "a type it doesn't offer", requested: [{ provider: "compute", resourceType: "cluster" }], message: "the DigitalOcean connector doesn't offer compute cluster" },
-    { name: "another provider's type", requested: [{ provider: "object-store", resourceType: "worker" }], message: "the DigitalOcean connector doesn't offer object-store worker" },
-    { name: "an inherited property's name", requested: [{ provider: "compute", resourceType: "toString" }], message: "the DigitalOcean connector doesn't offer compute toString" },
+    {
+      name: "a type it doesn't offer",
+      requested: [{ provider: "compute", resourceType: "cluster" }],
+      message: "the DigitalOcean connector doesn't offer compute cluster",
+    },
+    {
+      name: "another provider's type",
+      requested: [{ provider: "object-store", resourceType: "worker" }],
+      message: "the DigitalOcean connector doesn't offer object-store worker",
+    },
+    {
+      name: "an inherited property's name",
+      requested: [{ provider: "compute", resourceType: "toString" }],
+      message: "the DigitalOcean connector doesn't offer compute toString",
+    },
   ])("throws for $name, which the abstract never passes", ({ requested, message }) => {
     expect(() => credentialFor({ requested })).toThrow(message);
   });
@@ -102,14 +149,19 @@ describe("the text a connection seals", () => {
   });
 
   test("is read in whatever order an earlier version wrote it", () => {
-    expect(credentialOfBlob('{"clientId":"client","account":"team-uuid","region":"atl1","accessToken":"access","refreshToken":"refresh","expiresAt":5}')).toEqual(Option.some(credential));
+    expect(
+      credentialOfBlob('{"clientId":"client","account":"team-uuid","region":"atl1","accessToken":"access","refreshToken":"refresh","expiresAt":5}'),
+    ).toEqual(Option.some(credential));
   });
 
   test.each([
     { name: "no JSON", blob: "access" },
     { name: "no refresh token", blob: '{"accessToken":"access","expiresAt":5,"clientId":"client","region":"atl1"}' },
     { name: "an empty token", blob: '{"accessToken":"","refreshToken":"refresh","expiresAt":5,"clientId":"client","region":"atl1"}' },
-    { name: "a team that is JSON's null", blob: '{"accessToken":"access","refreshToken":"refresh","expiresAt":5,"clientId":"client","account":null,"region":"atl1"}' },
+    {
+      name: "a team that is JSON's null",
+      blob: '{"accessToken":"access","refreshToken":"refresh","expiresAt":5,"clientId":"client","account":null,"region":"atl1"}',
+    },
   ])("is no credential with $name", ({ blob }) => {
     expect(credentialOfBlob(blob)).toEqual(Option.none());
   });

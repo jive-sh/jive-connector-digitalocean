@@ -17,8 +17,16 @@ export const tagArgs = v.object({ tag });
 export const withMachinesArgs = v.object({ organization: v.string() });
 export const inPoolArgs = v.object({ organization: v.string(), pool: v.string() });
 export const insertArgs = v.object({
-  organization: v.string(), worker: v.string(), tag, caller: v.object({ holder: v.string(), organization: v.string() }),
-  connection: v.optional(v.string()), account: v.string(), region: v.string(), reportSecretHash: v.string(), deadline: v.number(), now,
+  organization: v.string(),
+  worker: v.string(),
+  tag,
+  caller: v.object({ holder: v.string(), organization: v.string() }),
+  connection: v.optional(v.string()),
+  account: v.string(),
+  region: v.string(),
+  reportSecretHash: v.string(),
+  deadline: v.number(),
+  now,
 });
 export const stopProvisioningArgs = v.object({ tag, connection: v.string(), failure: v.optional(v.string()) });
 export const attachMachineArgs = v.object({ tag, dropletId: v.optional(v.number()), firewallId: v.optional(v.string()) });
@@ -26,7 +34,12 @@ export const identifyDropletArgs = v.object({ tag, connection: v.string(), dropl
 export const endArgs = v.object({ tag, state: workerState, exitCode: v.union(v.number(), v.null()), now, failure: v.optional(v.string()) });
 export const machineRemovedArgs = v.object({ tag, now, dropletId: v.union(v.number(), v.null()), firewallId: v.union(v.string(), v.null()) });
 export const acceptReportArgs = v.object({
-  tag, secretHash: v.string(), exitCode: v.union(v.number(), v.null()), timedOut: v.boolean(), output: v.id("_storage"), now,
+  tag,
+  secretHash: v.string(),
+  exitCode: v.union(v.number(), v.null()),
+  timedOut: v.boolean(),
+  output: v.id("_storage"),
+  now,
 });
 export const removeMachineArgs = v.object({ tag, retry: v.optional(v.number()), connection: v.optional(v.string()) });
 export const outputTextArgs = v.object({ output: v.id("_storage") });

@@ -4,7 +4,23 @@ import { digitalOceanIdentity } from "../identity";
 import { mutation } from "./_generated/server";
 import { connector } from "./connector";
 
-export const { status, forOrganization, types, schema, forget, allow, issue, sealedOf, beginRefresh, reseal, releaseRefresh, expireSignIn, recordSetupStep, configurePasskeySigner, passkeySignerOf } = connector.connection;
+export const {
+  status,
+  forOrganization,
+  types,
+  schema,
+  forget,
+  allow,
+  issue,
+  sealedOf,
+  beginRefresh,
+  reseal,
+  releaseRefresh,
+  expireSignIn,
+  recordSetupStep,
+  configurePasskeySigner,
+  passkeySignerOf,
+} = connector.connection;
 export const completeSetupStep: typeof connector.connection.completeSetupStep = connector.connection.completeSetupStep;
 export const store: typeof connector.connection.store = connector.connection.store;
 export const ofOrganization: typeof connector.connection.ofOrganization = connector.connection.ofOrganization;
@@ -37,23 +53,28 @@ export const migrateFilesystems = mutation({
     /** None for a connection older than 0.10, which selects every type without saying so. */
     const maybeResources = Option.fromUndefinedOr(row.resources);
 
-    const grants = await ctx.db.query("grants")
-      .withIndex("by_connection_and_holder", (q) => q.eq("connection", row._id)).collect();
+    const grants = await ctx.db
+      .query("grants")
+      .withIndex("by_connection_and_holder", (q) => q.eq("connection", row._id))
+      .collect();
     const legacy = grants.filter((grant) => grant.resourceType === "volume");
     const selecting = (resourceType: string) =>
-      Option.match(maybeResources, { onNone: () => 0, onSome: (resources) => resources.filter((ref) => ref.provider === "compute" && ref.resourceType === resourceType).length });
+      Option.match(maybeResources, {
+        onNone: () => 0,
+        onSome: (resources) => resources.filter((ref) => ref.provider === "compute" && ref.resourceType === resourceType).length,
+      });
     const selected = selecting("volume");
     if (selected === 0 && legacy.length === 0) return { grants: 0, resources: 0 };
 
     // A partially converted selection could enable previously dormant grants. Never merge two sets of rights.
-    if (selecting("filesystem") > 0
-        || grants.some((grant) => grant.resourceType === "filesystem")) {
+    if (selecting("filesystem") > 0 || grants.some((grant) => grant.resourceType === "filesystem")) {
       throw new Error("This connection has both legacy and current filesystem records. Check its grants before migrating.");
     }
     if (Option.isSome(maybeResources) && selected > 0) {
       await ctx.db.patch(row._id, {
         resources: maybeResources.value.map((ref) =>
-          ref.provider === "compute" && ref.resourceType === "volume" ? { ...ref, resourceType: "filesystem" } : ref),
+          ref.provider === "compute" && ref.resourceType === "volume" ? { ...ref, resourceType: "filesystem" } : ref,
+        ),
       });
     }
     for (const grant of legacy) await ctx.db.patch(grant._id, { resourceType: "filesystem" });

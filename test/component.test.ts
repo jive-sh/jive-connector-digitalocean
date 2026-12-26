@@ -12,7 +12,21 @@ import schema from "../src/component/schema";
 import { workerRecordOf, type WorkerRecord } from "../src/component/workerRecord";
 import type { Doc } from "../src/component/_generated/dataModel";
 import type { DatabaseReader } from "../src/component/_generated/server";
-import { ACCESS_TOKEN, CODE, LEAK, NO_PAUSE, OTHER_ACCESS_TOKEN, OTHER_CODE, REDIRECT_URI, REFRESH_TOKEN, SHARED_CODE, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
+import {
+  ACCESS_TOKEN,
+  CODE,
+  LEAK,
+  NO_PAUSE,
+  OTHER_ACCESS_TOKEN,
+  OTHER_CODE,
+  REDIRECT_URI,
+  REFRESH_TOKEN,
+  SHARED_CODE,
+  VERIFIER,
+  cloud,
+  resetCloud,
+  serveDigitalOcean,
+} from "./fakeDigitalOcean";
 
 /** The component's own functions on an in-memory Convex: the gate in front of DigitalOcean's API, and that API's fake behind it. */
 
@@ -35,16 +49,25 @@ const RUN = { resourceType: "worker", instance: "*", permission: "run" };
 const MOUNT = { resourceType: "filesystem", instance: "decomp/compiler-cache", permission: "mount" };
 const ADMINISTER_FILESYSTEMS = { resourceType: "filesystem", instance: "*", permission: "administer" };
 const SPEC = {
-  pool: "decomp", name: "run-1", image: "ghcr.io/open-empires/gate-compile:1.0.0", command: ["compile", "--batch", "20"],
-  environment: { JIVE_STEP: "compile" }, cpus: 4, memoryGib: 8, filesystems: [],
-  network: { kind: "none" }, timeoutSeconds: 600,
+  pool: "decomp",
+  name: "run-1",
+  image: "ghcr.io/open-empires/gate-compile:1.0.0",
+  command: ["compile", "--batch", "20"],
+  environment: { JIVE_STEP: "compile" },
+  cpus: 4,
+  memoryGib: 8,
+  filesystems: [],
+  network: { kind: "none" },
+  timeoutSeconds: 600,
 };
 type Args = Record<string, unknown>;
 
 /** An object as it crosses to the component or back, where a field can be null, from its JSON. */
 const wire = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
-const NO_MACHINE = Schema.encodeSync(Schema.Struct({ dropletId: Schema.OptionFromNullOr(Schema.Number), firewallId: Schema.OptionFromNullOr(Schema.String) }))(
-  { dropletId: Option.none(), firewallId: Option.none() });
+const NO_MACHINE = Schema.encodeSync(Schema.Struct({ dropletId: Schema.OptionFromNullOr(Schema.Number), firewallId: Schema.OptionFromNullOr(Schema.String) }))({
+  dropletId: Option.none(),
+  firewallId: Option.none(),
+});
 
 /** The item there, or a failure that says there is none. */
 const at = <A>(list: ReadonlyArray<A>, index: number): A => Option.getOrThrow(Arr.get(list, index));
@@ -63,11 +86,20 @@ const action = (name: string, args: Args) => t.action(makeFunctionReference<"act
 const query = (name: string, args: Args) => t.query(makeFunctionReference<"query", Args, unknown>(name), args);
 const mutation = (name: string, args: Args) => t.mutation(makeFunctionReference<"mutation", Args, unknown>(name), args);
 /** The id of the connection a sign-in answered with; throws for a refusal, naming it. */
-const connectedAs = (answer: unknown): string => Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(answer).connection;
-const accounts = async () => Schema.decodeUnknownSync(Schema.Array(Schema.Struct({
-  connection: Schema.String, account: Schema.Struct({ id: Schema.String }), status: Schema.Unknown,
-})))(await query("connection:forOrganization", { organization: ORGANIZATION }));
-const createdShare = (answer: unknown): string => Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("created"), shareId: Schema.String }))(answer).shareId;
+const connectedAs = (answer: unknown): string =>
+  Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(answer).connection;
+const accounts = async () =>
+  Schema.decodeUnknownSync(
+    Schema.Array(
+      Schema.Struct({
+        connection: Schema.String,
+        account: Schema.Struct({ id: Schema.String }),
+        status: Schema.Unknown,
+      }),
+    ),
+  )(await query("connection:forOrganization", { organization: ORGANIZATION }));
+const createdShare = (answer: unknown): string =>
+  Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("created"), shareId: Schema.String }))(answer).shareId;
 const connectionIn = (ctx: { readonly db: Pick<DatabaseReader, "normalizeId"> }, id: string) => known(Option.fromNullOr(ctx.db.normalizeId("connections", id)));
 const allow = (grants: ReadonlyArray<Record<string, string>>, holder = WORKFLOW.holder) =>
   mutation("connection:allow", { connection, organization: ORGANIZATION, holder, grants: [...grants] });
@@ -84,10 +116,14 @@ const DONE = { exitCode: 0, timedOut: false, output: "compiled 20 units\n" };
 const report = (body: { worker: string; secret: string }, { output, ...outcome }: { readonly output: string } & Args = DONE) =>
   action("reports:report", { ...body, ...outcome, outputBase64: btoa(output) });
 
-beforeAll(() => { server = serveDigitalOcean(); });
+beforeAll(() => {
+  server = serveDigitalOcean();
+});
 afterAll(async () => {
   await server.stop(true);
-  for (const { name, maybeValue } of before) if (Option.isNone(maybeValue)) delete process.env[name]; else process.env[name] = maybeValue.value;
+  for (const { name, maybeValue } of before)
+    if (Option.isNone(maybeValue)) delete process.env[name];
+    else process.env[name] = maybeValue.value;
 });
 beforeEach(async () => {
   resetCloud();
@@ -108,7 +144,10 @@ const consent = (changes: Args) => JSON.stringify({ ...CONSENT, ...changes });
 
 describe("connecting", () => {
   test("exchanges the consent code inside the component, seals the tokens, and names the team", async () => {
-    expect(await query("connection:status", { connection, organization: ORGANIZATION })).toMatchObject({ status: "connected", account: { id: "team-uuid", name: "DigitalOcean team Acme" } });
+    expect(await query("connection:status", { connection, organization: ORGANIZATION })).toMatchObject({
+      status: "connected",
+      account: { id: "team-uuid", name: "DigitalOcean team Acme" },
+    });
     const stored = JSON.stringify(await t.run((ctx) => ctx.db.query("connections").collect()));
     expect(stored).not.toContain(ACCESS_TOKEN);
     expect(stored).not.toContain(REFRESH_TOKEN);
@@ -124,7 +163,10 @@ describe("connecting", () => {
     ]) {
       cloud.maybeConsentScopes = maybeScopes;
       const answer = await action("connection:connect", {
-        organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested,
+        organization: ORGANIZATION,
+        reach: ["decomp"],
+        blob: consent({ code: OTHER_CODE }),
+        requested,
       });
       expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("granted different permissions") });
     }
@@ -135,8 +177,9 @@ describe("connecting", () => {
   test("refuses a sign-in that got another permission in place of one asked for", async () => {
     const [, ...rest] = digitalOceanOAuth.scopes;
     cloud.maybeConsentScopes = Option.some([...rest, "billing:read"].join(" "));
-    expect(await action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES }))
-      .toMatchObject({ status: "refused", reason: expect.stringContaining("granted different permissions") });
+    expect(
+      await action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES }),
+    ).toMatchObject({ status: "refused", reason: expect.stringContaining("granted different permissions") });
     expect(cloud.revoked).toEqual([OTHER_ACCESS_TOKEN]);
   });
 
@@ -148,8 +191,10 @@ describe("connecting", () => {
     // The fake answers at this address too, so only the check on the address can refuse it.
     process.env[variable] = `${server.url.origin.replace("127.0.0.1", "localhost")}${path}`;
     cloud.requests = 0;
-    const run = () => variable === "DIGITALOCEAN_API_URL" ? create()
-      : action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({}), requested: OFFERED_TYPES });
+    const run = () =>
+      variable === "DIGITALOCEAN_API_URL"
+        ? create()
+        : action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({}), requested: OFFERED_TYPES });
     expect(await run()).toMatchObject({ status: "refused" });
     expect(cloud.requests).toBe(0);
   });
@@ -158,7 +203,12 @@ describe("connecting", () => {
     const before = await query("connection:status", { connection, organization: ORGANIZATION });
     cloud.maybeConsentScopes = Option.some("");
     cloud.maybeFailing = Option.some("POST /oauth/revoke");
-    const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: [WORKER] });
+    const answer = await action("connection:connect", {
+      organization: ORGANIZATION,
+      reach: ["decomp"],
+      blob: consent({ code: OTHER_CODE }),
+      requested: [WORKER],
+    });
     expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("could not end the sign-in") });
     expect(await query("connection:status", { connection, organization: ORGANIZATION })).toEqual(before);
   });
@@ -166,7 +216,12 @@ describe("connecting", () => {
   test("revokes the new token if team verification fails and preserves the saved connection", async () => {
     const before = await query("connection:status", { connection, organization: ORGANIZATION });
     cloud.maybeFailing = Option.some("GET /v2/account");
-    const answer = await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES });
+    const answer = await action("connection:connect", {
+      organization: ORGANIZATION,
+      reach: ["decomp"],
+      blob: consent({ code: OTHER_CODE }),
+      requested: OFFERED_TYPES,
+    });
     expect(answer).toMatchObject({ status: "refused" });
     expect(cloud.revoked).toEqual([OTHER_ACCESS_TOKEN]);
     expect(await query("connection:status", { connection, organization: ORGANIZATION })).toEqual(before);
@@ -176,21 +231,27 @@ describe("connecting", () => {
     const requested = [WORKER];
     const replacing = { connection, organization: ORGANIZATION };
     await allow([RUN, MOUNT, ADMINISTER_FILESYSTEMS]);
-    const offers = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ resourceType: Schema.String, label: Schema.NonEmptyString })))(await query("connection:offers", {}));
+    const offers = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ resourceType: Schema.String, label: Schema.NonEmptyString })))(
+      await query("connection:offers", {}),
+    );
     const filesystem = the(offers, ({ resourceType }) => resourceType === FILESYSTEM.resourceType);
     const { request, warning } = credentialFor({ requested });
     expect(await query("connection:request", { requested, replacing })).toEqual({
-      status: "ready", request: { scopes: request.scopes, parameters: {} },
+      status: "ready",
+      request: { scopes: request.scopes, parameters: {} },
       warning: `${warning} If you replace this sign-in, you’ll lose access to ${filesystem.label}.`,
     });
     expect(await query("connection:request", { requested: [], replacing })).toMatchObject({ status: "refused" });
     cloud.maybeConsentScopes = Option.some(request.scopes.join(" "));
-    expect(await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested }))
-      .toMatchObject({ status: "connected", connection });
+    expect(await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested })).toMatchObject({
+      status: "connected",
+      connection,
+    });
     expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, resources: requested }]);
     cloud.maybeFailing = Option.some("GET /v2/nfs");
     expect(await create({ filesystems: [{ filesystem: MOUNT.instance, path: "/cache" }] })).toMatchObject({
-      status: "refused", reason: expect.stringContaining("isn't enabled on this connection"),
+      status: "refused",
+      reason: expect.stringContaining("isn't enabled on this connection"),
     });
     expect(cloud.droplets).toEqual([]);
   });
@@ -234,10 +295,20 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
     const blob = JSON.stringify({ accessToken, refreshToken: REFRESH_TOKEN, expiresAt, clientId: digitalOceanOAuth.clientId, region: "atl1" });
     const sealed = await sealCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), blob, binding);
     if (typeof sealed === "string") throw new Error(sealed);
-    const stored = await t.run((ctx) => ctx.db.insert("connections", {
-      organization: LEGACY_ORGANIZATION, system: "digitalocean", account: { id: "team-uuid", name: "DigitalOcean team Acme" }, reach: ["decomp"],
-      sealed: sealed.sealed, keyVersion: sealed.keyVersion, expiresAt, refreshable: true, connectedAt: Date.now(), refreshLockedUntil: 0,
-    }));
+    const stored = await t.run((ctx) =>
+      ctx.db.insert("connections", {
+        organization: LEGACY_ORGANIZATION,
+        system: "digitalocean",
+        account: { id: "team-uuid", name: "DigitalOcean team Acme" },
+        reach: ["decomp"],
+        sealed: sealed.sealed,
+        keyVersion: sealed.keyVersion,
+        expiresAt,
+        refreshable: true,
+        connectedAt: Date.now(),
+        refreshLockedUntil: 0,
+      }),
+    );
     await mutation("connection:allow", { connection: stored, organization: LEGACY_ORGANIZATION, holder: WORKFLOW.holder, grants: [RUN] });
     return stored;
   };
@@ -261,7 +332,10 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
   test("is refused when what it sealed holds no token", async () => {
     const legacy = await storeLegacy(Date.now() + 3_600_000, "");
     cloud.requests = 0;
-    expect(await action("workers:create", { connection: legacy, caller: legacyCaller, spec: SPEC })).toMatchObject({ status: "refused", reason: "the credential can't be read" });
+    expect(await action("workers:create", { connection: legacy, caller: legacyCaller, spec: SPEC })).toMatchObject({
+      status: "refused",
+      reason: "the credential can't be read",
+    });
     expect(cloud.requests).toBe(0);
   });
 
@@ -291,15 +365,26 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
 describe("several DigitalOcean teams in one organization", () => {
   /** Connects the organization's second team, and lets the workflow run workers through it too. */
   const connectOtherTeam = async (): Promise<string> => {
-    const other = connectedAs(await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES }));
-    await mutation("connection:allow", { connection: other, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: [RUN, { resourceType: "worker", instance: "*", permission: "administer" }] });
+    const other = connectedAs(
+      await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES }),
+    );
+    await mutation("connection:allow", {
+      connection: other,
+      organization: ORGANIZATION,
+      holder: WORKFLOW.holder,
+      grants: [RUN, { resourceType: "worker", instance: "*", permission: "administer" }],
+    });
     return other;
   };
 
   test("forOrganization lists every connected team", async () => {
     const other = await connectOtherTeam();
-    expect((await accounts()).map(({ connection: id, account }) => ({ id, account: account.id })).sort((a, b) => a.id.localeCompare(b.id)))
-      .toEqual([{ id: connection, account: "team-uuid" }, { id: other, account: "team-other-uuid" }].sort((a, b) => a.id.localeCompare(b.id)));
+    expect((await accounts()).map(({ connection: id, account }) => ({ id, account: account.id })).sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+      [
+        { id: connection, account: "team-uuid" },
+        { id: other, account: "team-other-uuid" },
+      ].sort((a, b) => a.id.localeCompare(b.id)),
+    );
   });
 
   test("another team's connection neither sees, lists nor removes a worker, and calls DigitalOcean for none of it", async () => {
@@ -308,7 +393,10 @@ describe("several DigitalOcean teams in one organization", () => {
     const other = await connectOtherTeam();
     cloud.writes = [];
     expect(await action("workers:get", { connection: other, caller: WORKFLOW, id: "decomp/run-1" })).toMatchObject({ status: "missing" });
-    expect(await action("workers:list", { connection: other, caller: WORKFLOW, parent: { pool: "decomp" } })).toMatchObject({ status: "listed", resources: [] });
+    expect(await action("workers:list", { connection: other, caller: WORKFLOW, parent: { pool: "decomp" } })).toMatchObject({
+      status: "listed",
+      resources: [],
+    });
     expect(await action("workers:remove", { connection: other, caller: WORKFLOW, id: "decomp/run-1" })).toMatchObject({ status: "missing" });
     expect(cloud.writes).toEqual([]);
     expect(first(await workers())).toMatchObject({ account: "team-uuid", maybeMachineRemovedAt: Option.none() });
@@ -346,7 +434,10 @@ describe("starting a worker", () => {
   test("makes its record, then a firewall bound to its own tag, then its droplet, in the cheapest size that fits", async () => {
     await allow([RUN]);
     const answer = await create();
-    expect(answer).toMatchObject({ status: "ready", resource: { id: "decomp/run-1", state: "starting", machines: 1, ...wire('{"exitCode":null,"output":null}') } });
+    expect(answer).toMatchObject({
+      status: "ready",
+      resource: { id: "decomp/run-1", state: "starting", machines: 1, ...wire('{"exitCode":null,"output":null}') },
+    });
     const droplet = first(cloud.droplets);
     const firewall = first(cloud.firewalls);
     const record = first(await workers());
@@ -371,7 +462,11 @@ describe("starting a worker", () => {
     await allow([RUN]);
     await create();
     expect(first(cloud.droplets).userData).toContain("'--network' 'none'");
-    expect(first(cloud.firewalls).outbound).toMatchObject([{ protocol: "tcp", ports: "443" }, { protocol: "udp", ports: "53" }, { protocol: "tcp", ports: "53" }]);
+    expect(first(cloud.firewalls).outbound).toMatchObject([
+      { protocol: "tcp", ports: "443" },
+      { protocol: "udp", ports: "53" },
+      { protocol: "tcp", ports: "53" },
+    ]);
   });
 
   test("is refused without a grant, and DigitalOcean is asked to make nothing", async () => {
@@ -439,7 +534,11 @@ describe("starting a worker", () => {
   });
 
   test.each([
-    { name: "nothing", answer: () => HttpServerResponse.toWeb(HttpServerResponse.empty({ status: 204 })), reason: "it answered nothing where an answer was expected" },
+    {
+      name: "nothing",
+      answer: () => HttpServerResponse.toWeb(HttpServerResponse.empty({ status: 204 })),
+      reason: "it answered nothing where an answer was expected",
+    },
     { name: "something that is no JSON", answer: () => new Response("<html>", { status: 200 }), reason: "its answer is not JSON" },
     { name: "JSON of another shape", answer: () => Response.json({ droplets: "none" }), reason: "its answer is not in the shape Jive reads" },
     { name: "HTTP 404", answer: () => Response.json({ message: LEAK }, { status: 404 }), reason: "it answered HTTP 404" },
@@ -563,7 +662,9 @@ describe("a worker past its deadline", () => {
     const record = first(await workers());
     const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
     expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
-      name: "records:removeMachine", args: [{ tag: record.tag }], scheduledTime: record.deadline + 60_000,
+      name: "records:removeMachine",
+      args: [{ tag: record.tag }],
+      scheduledTime: record.deadline + 60_000,
     });
   });
 
@@ -605,9 +706,39 @@ describe("the sweep", () => {
     await allow([RUN]);
     await create();
     const organizationTag = the(first(cloud.droplets).tags, (tag) => tag.startsWith("jive-org-"));
-    cloud.droplets.push({ id: 1, name: "orphan", region: "atl1", size: "s-4vcpu-8gb", image: "x", tags: ["jive-worker", organizationTag, "jive-worker-gone"], userData: "", maybeVpcId: Option.none(), status: "active" });
-    cloud.droplets.push({ id: 2, name: "agentic-workspace", region: "sfo2", size: "s-4vcpu-8gb", image: "x", tags: [], userData: "", maybeVpcId: Option.none(), status: "active" });
-    cloud.droplets.push({ id: 3, name: "another-orgs", region: "atl1", size: "s-4vcpu-8gb", image: "x", tags: ["jive-worker", "jive-org-0000000000000000"], userData: "", maybeVpcId: Option.none(), status: "active" });
+    cloud.droplets.push({
+      id: 1,
+      name: "orphan",
+      region: "atl1",
+      size: "s-4vcpu-8gb",
+      image: "x",
+      tags: ["jive-worker", organizationTag, "jive-worker-gone"],
+      userData: "",
+      maybeVpcId: Option.none(),
+      status: "active",
+    });
+    cloud.droplets.push({
+      id: 2,
+      name: "agentic-workspace",
+      region: "sfo2",
+      size: "s-4vcpu-8gb",
+      image: "x",
+      tags: [],
+      userData: "",
+      maybeVpcId: Option.none(),
+      status: "active",
+    });
+    cloud.droplets.push({
+      id: 3,
+      name: "another-orgs",
+      region: "atl1",
+      size: "s-4vcpu-8gb",
+      image: "x",
+      tags: ["jive-worker", "jive-org-0000000000000000"],
+      userData: "",
+      maybeVpcId: Option.none(),
+      status: "active",
+    });
     await get();
     expect(cloud.droplets.map(({ name }) => name).sort()).toEqual(["agentic-workspace", "another-orgs", "jive-decomp-run-1"]);
   });
@@ -635,17 +766,33 @@ describe("removing a worker", () => {
 });
 
 const share = {
-  id: "nfs-1", name: "jive-decomp-compiler-cache", region: "atl1", sizeGib: 50, status: "ACTIVE",
-  maybeHost: Option.some("10.10.0.5"), mountPath: "/123456/old-share-uuid", vpcIds: ["vpc-atl1"],
+  id: "nfs-1",
+  name: "jive-decomp-compiler-cache",
+  region: "atl1",
+  sizeGib: 50,
+  status: "ACTIVE",
+  maybeHost: Option.some("10.10.0.5"),
+  mountPath: "/123456/old-share-uuid",
+  vpcIds: ["vpc-atl1"],
 };
 
 describe("a worker's record", () => {
   const TAG = "jive-worker-aaaaaaaaaaaaaaaaaaaaaaaa";
   const OTHER_CONNECTION = "another-connection";
-  const insert = (changes: Args = {}) => mutation("records:insert", {
-    organization: ORGANIZATION, worker: "decomp/run-1", tag: TAG, caller: WORKFLOW, connection, account: "team-uuid", region: "atl1",
-    reportSecretHash: "hash", deadline: Date.now() + 600_000, now: Date.now(), ...changes,
-  });
+  const insert = (changes: Args = {}) =>
+    mutation("records:insert", {
+      organization: ORGANIZATION,
+      worker: "decomp/run-1",
+      tag: TAG,
+      caller: WORKFLOW,
+      connection,
+      account: "team-uuid",
+      region: "atl1",
+      reportSecretHash: "hash",
+      deadline: Date.now() + 600_000,
+      now: Date.now(),
+      ...changes,
+    });
   type Row = Omit<Doc<"workers">, "_id" | "_creationTime">;
   /** The worker as `change` makes it of a bound one that is starting, with a firewall and a droplet of its own. */
   const stored = async (change: (row: Row) => Row) => {
@@ -657,8 +804,10 @@ describe("a worker's record", () => {
     return async () => first(await workers());
   };
   const settled = (row: Row): Row => Struct.omit(row, ["provisioning"]);
-  const removals = async () => (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect()))
-    .filter(({ name, scheduledTime }) => name === "records:removeMachine" && scheduledTime <= Date.now() + 1000);
+  const removals = async () =>
+    (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect())).filter(
+      ({ name, scheduledTime }) => name === "records:removeMachine" && scheduledTime <= Date.now() + 1000,
+    );
 
   test("is made once for one id, and a second is told there is one", async () => {
     expect(await insert()).toEqual(expect.any(String));
@@ -682,7 +831,13 @@ describe("a worker's record", () => {
     const read = await stored((row) => ({ ...row, state: "succeeded", exitCode: 0, endedAt: 5 }));
     await mutation("records:stopProvisioning", { tag: TAG, connection, failure: "interrupted" });
     await mutation("records:end", { tag: TAG, state: "failed", exitCode: 1, now: 9, failure: "late" });
-    expect(await read()).toMatchObject({ state: "succeeded", provisioning: false, maybeExitCode: Option.some(0), maybeEndedAt: Option.some(5), maybeFailure: Option.none() });
+    expect(await read()).toMatchObject({
+      state: "succeeded",
+      provisioning: false,
+      maybeExitCode: Option.some(0),
+      maybeEndedAt: Option.some(5),
+      maybeFailure: Option.none(),
+    });
   });
 
   test("takes a late droplet only while one is awaited, through its own connection, and never another in its place", async () => {
@@ -736,29 +891,41 @@ describe("workers bound to a named pool", () => {
   const pauseRequest = () => {
     const arrival = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    return { arrived: arrival.promise, release: () => release.resolve(), pause: () => { arrival.resolve(); return release.promise; } };
+    return {
+      arrived: arrival.promise,
+      release: () => release.resolve(),
+      pause: () => {
+        arrival.resolve();
+        return release.promise;
+      },
+    };
   };
   // Convex pins each mutation's clock to at least the last commit. A runAfter(0) handoff
   // can therefore be due several ticks beyond the test clock, even after its parent finished.
   const finishNextJob = async (name: "records:stopProvisioning" | "records:removeMachine") => {
     const jobs = () => t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
-    const next = first((await jobs()).filter((job) => job.name === name && job.state.kind === "pending")
-      .sort((a, b) => a.scheduledTime - b.scheduledTime));
+    const next = first((await jobs()).filter((job) => job.name === name && job.state.kind === "pending").sort((a, b) => a.scheduledTime - b.scheduledTime));
     vi.advanceTimersByTime(Math.max(0, Math.ceil(next.scheduledTime - Date.now())) + 1);
     await t.finishInProgressScheduledFunctions();
     expect(the(await jobs(), (job) => job._id === next._id).state.kind).toBe("success");
   };
   const sharedConnection = async () => {
-    const shared = connectedAs(await action("connection:connectShared", {
-      owner: "sam", uses: [{ organization: ORGANIZATION, reach: [SPEC.pool, "inputs"] }],
-      blob: consent({ code: SHARED_CODE }), requested: OFFERED_TYPES,
-    }));
+    const shared = connectedAs(
+      await action("connection:connectShared", {
+        owner: "sam",
+        uses: [{ organization: ORGANIZATION, reach: [SPEC.pool, "inputs"] }],
+        blob: consent({ code: SHARED_CODE }),
+        requested: OFFERED_TYPES,
+      }),
+    );
     expect(shared).not.toBe(connection);
     return shared;
   };
   const grantShared = (input: { connection: string; grants: Array<typeof RUN> }) =>
     mutation("connection:allow", {
-      ...input, organization: ORGANIZATION, holder: WORKFLOW.holder,
+      ...input,
+      organization: ORGANIZATION,
+      holder: WORKFLOW.holder,
     });
 
   test("one pool grant covers creation, retry, lookup and removal without sweeping an expired sibling", async () => {
@@ -784,8 +951,12 @@ describe("workers bound to a named pool", () => {
     expect(await action("workers:getBound", target)).toMatchObject({ resource: { machines: 0, state: "failed" } });
     expect(cloud.dropletQueries).toEqual(Array(5).fill(record.tag));
     expect(cloud.writes).toEqual([
-      "POST /v2/tags", "POST /v2/firewalls", "POST /v2/droplets",
-      `DELETE /v2/droplets/${known(record.maybeDropletId)}`, `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`, `DELETE /v2/tags/${record.tag}`,
+      "POST /v2/tags",
+      "POST /v2/firewalls",
+      "POST /v2/droplets",
+      `DELETE /v2/droplets/${known(record.maybeDropletId)}`,
+      `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`,
+      `DELETE /v2/tags/${record.tag}`,
     ]);
     expect(cloud.droplets).toEqual([original]);
     expect(cloud.tags).toEqual([sibling.tag]);
@@ -798,7 +969,10 @@ describe("workers bound to a named pool", () => {
   test("the spec of a bound create names the bound pool", async () => {
     await t.run((ctx) => ctx.db.patch(connectionIn(ctx, connection), { reach: [SPEC.pool, "other"] }));
     await allow([poolGrant, { ...RUN, instance: "other" }]);
-    expect(await action("workers:createBound", { ...binding(), spec: { ...SPEC, pool: "other" } })).toEqual({ status: "refused", reason: "the worker spec must name the bound pool" });
+    expect(await action("workers:createBound", { ...binding(), spec: { ...SPEC, pool: "other" } })).toEqual({
+      status: "refused",
+      reason: "the worker spec must name the bound pool",
+    });
     expect(cloud.writes).toEqual([]);
   });
 
@@ -822,11 +996,41 @@ describe("workers bound to a named pool", () => {
   });
 
   test.each([
-    { name: "a second droplet with its tag", recorded: true, change: () => { cloud.droplets.push({ ...first(cloud.droplets), id: 5 }); } },
-    { name: "a second droplet with its tag, where none is recorded", recorded: false, change: () => { cloud.droplets.push({ ...first(cloud.droplets), id: 5 }); } },
-    { name: "a second firewall with its tag", recorded: true, change: () => { cloud.firewalls.push({ ...first(cloud.firewalls), id: "fw-5" }); } },
-    { name: "a second firewall with its tag, where none is recorded", recorded: false, change: () => { cloud.firewalls.push({ ...first(cloud.firewalls), id: "fw-5" }); } },
-    { name: "another firewall than the recorded one", recorded: true, change: () => { first(cloud.firewalls).id = "fw-5"; } },
+    {
+      name: "a second droplet with its tag",
+      recorded: true,
+      change: () => {
+        cloud.droplets.push({ ...first(cloud.droplets), id: 5 });
+      },
+    },
+    {
+      name: "a second droplet with its tag, where none is recorded",
+      recorded: false,
+      change: () => {
+        cloud.droplets.push({ ...first(cloud.droplets), id: 5 });
+      },
+    },
+    {
+      name: "a second firewall with its tag",
+      recorded: true,
+      change: () => {
+        cloud.firewalls.push({ ...first(cloud.firewalls), id: "fw-5" });
+      },
+    },
+    {
+      name: "a second firewall with its tag, where none is recorded",
+      recorded: false,
+      change: () => {
+        cloud.firewalls.push({ ...first(cloud.firewalls), id: "fw-5" });
+      },
+    },
+    {
+      name: "another firewall than the recorded one",
+      recorded: true,
+      change: () => {
+        first(cloud.firewalls).id = "fw-5";
+      },
+    },
   ])("$name leaves the whole machine alone, and the job says so", async ({ recorded, change }) => {
     await allow([poolGrant]);
     expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "ready" });
@@ -834,7 +1038,10 @@ describe("workers bound to a named pool", () => {
     const record = first(await workers());
     if (!recorded) await t.run((ctx) => ctx.db.patch(record._id, NO_MACHINE));
     cloud.writes = [];
-    expect(await action("workers:removeBound", { ...binding(), worker })).toEqual({ status: "refused", reason: `could not verify the DigitalOcean machine for ${worker}` });
+    expect(await action("workers:removeBound", { ...binding(), worker })).toEqual({
+      status: "refused",
+      reason: `could not verify the DigitalOcean machine for ${worker}`,
+    });
     await t.run((ctx) => ctx.db.patch(record._id, { deadline: Date.now() - 120_000 }));
     const warned = vi.spyOn(console, "warn");
     await action("records:removeMachine", { tag: record.tag });
@@ -862,7 +1069,11 @@ describe("workers bound to a named pool", () => {
     expect(await action("workers:createBound", { ...binding(), spec: SPEC })).toMatchObject({ status: "ready" });
     cloud.apiCredentials.clear();
     cloud.writes = [];
-    for (const access of [{ ...binding(), caller: other }, { ...binding(), connection: shared }, { ...binding(), id: "other" }]) {
+    for (const access of [
+      { ...binding(), caller: other },
+      { ...binding(), connection: shared },
+      { ...binding(), id: "other" },
+    ]) {
       expect(await action("workers:createBound", { ...access, spec: SPEC })).toMatchObject({ status: "refused" });
       expect(await action("workers:getBound", { ...access, worker })).toEqual({ status: "missing" });
       expect(await action("workers:removeBound", { ...access, worker })).toEqual({ status: "missing" });
@@ -924,7 +1135,9 @@ describe("workers bound to a named pool", () => {
     } else {
       const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
       expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
-        name: "records:removeMachine", args: [{ tag: record.tag, connection: original }], scheduledTime: record.deadline + 60_000,
+        name: "records:removeMachine",
+        args: [{ tag: record.tag, connection: original }],
+        scheduledTime: record.deadline + 60_000,
       });
       await t.run((ctx) => ctx.db.patch(record._id, { deadline: Date.now() - 120_000 }));
       await action("records:removeMachine", { tag: record.tag });
@@ -933,7 +1146,9 @@ describe("workers bound to a named pool", () => {
     expect([...cloud.apiCredentials]).toEqual(["shared"]);
     expect(cloud.dropletQueries).toEqual([record.tag]);
     expect(cloud.writes).toEqual([
-      `DELETE /v2/droplets/${known(record.maybeDropletId)}`, `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`, `DELETE /v2/tags/${record.tag}`,
+      `DELETE /v2/droplets/${known(record.maybeDropletId)}`,
+      `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`,
+      `DELETE /v2/tags/${record.tag}`,
     ]);
     expect(cloud.droplets.map(({ id }) => id)).toEqual([known(sibling.maybeDropletId)]);
     expect(cloud.firewalls.map(({ id }) => id)).toEqual([known(sibling.maybeFirewallId)]);
@@ -964,11 +1179,15 @@ describe("workers bound to a named pool", () => {
         await t.finishInProgressScheduledFunctions();
         expect(cloud.writes).toEqual([deletion]);
         expect(isRemoved(first(await workers()))).toBe(false);
-        const pending = () => t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect())
-          .filter(({ state }) => state.kind === "pending"));
-        expect(await pending()).toMatchObject([{
-          name: "records:removeMachine", args: [{ tag: record.tag, connection: original, retry: 1 }], scheduledTime: Date.now() + 60_000,
-        }]);
+        const pending = () =>
+          t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect()).filter(({ state }) => state.kind === "pending"));
+        expect(await pending()).toMatchObject([
+          {
+            name: "records:removeMachine",
+            args: [{ tag: record.tag, connection: original, retry: 1 }],
+            scheduledTime: Date.now() + 60_000,
+          },
+        ]);
 
         if (outcome !== "still failing") cloud.maybeFailing = Option.none();
         if (outcome === "disconnected") {
@@ -1042,8 +1261,10 @@ describe("workers bound to a named pool", () => {
     const body = reportOf(first(cloud.droplets));
     await allow([]);
     cloud.maybeConsentScopes = Option.some(credentialFor({ requested }).request.scopes.join(" "));
-    expect(await action("connection:connect", { organization: ORGANIZATION, reach, blob: consent({}), requested }))
-      .toMatchObject({ status: "connected", connection });
+    expect(await action("connection:connect", { organization: ORGANIZATION, reach, blob: consent({}), requested })).toMatchObject({
+      status: "connected",
+      connection,
+    });
     const stored = known(Option.fromNullOr(await t.run((ctx) => ctx.db.get(connectionIn(ctx, connection)))));
     expect(stored).toMatchObject({ reach, resources: requested });
     await t.run((ctx) => ctx.db.patch(stored._id, { expiresAt: Date.now() - 1 }));
@@ -1113,43 +1334,41 @@ describe("workers bound to a named pool", () => {
     expect(cloud.tags).toEqual([]);
   });
 
-  test.each(["beforeTagCreate", "beforeDropletCreate"])(
-    "a stop during %s waits for the last attachment and cleans up after the grant moves",
-    async (stage) => {
-      const original = await sharedConnection();
-      const access = { ...binding(), connection: original };
-      await grantShared({ connection: original, grants: [poolGrant] });
-      const gate = pauseRequest();
-      cloud[stage] = gate.pause;
-      const start = action("workers:createBound", { ...access, spec: SPEC });
-      try {
-        await gate.arrived;
-        expect(await action("workers:removeBound", { ...access, worker })).toMatchObject({
-          status: "refused", reason: expect.stringContaining("removal is queued"),
-        });
-        const pending = first(await workers());
-        expect(pending).toMatchObject({ state: "failed", provisioning: true, maybeMachineRemovedAt: Option.none(), maybeDropletId: Option.none() });
-        await grantShared({ connection: original, grants: [] });
-        await allow([poolGrant]);
-        await action("records:removeMachine", { tag: pending.tag, connection: original });
-        expect(cloud.writes.some((call) => call.startsWith("DELETE"))).toBe(false);
-        cloud.apiCredentials.clear();
-      } finally {
-        gate.release();
-      }
-      expect(await start).toMatchObject({ status: "refused" });
-      await t.finishAllScheduledFunctions(() => {});
-      const ended = first(await workers());
-      expect(ended).toMatchObject({ maybeConnection: Option.some(original), state: "failed", maybeMachineRemovedAt: Option.some(expect.any(Number)) });
-      expect(Option.isSome(ended.maybeFirewallId)).toBe(true);
-      if (stage === "beforeDropletCreate") expect(Option.isSome(ended.maybeDropletId)).toBe(true);
-      else expect(cloud.writes).not.toContain("POST /v2/droplets");
-      expect([...cloud.apiCredentials]).toEqual(["shared"]);
-      expect(cloud.droplets).toEqual([]);
-      expect(cloud.firewalls).toEqual([]);
-      expect(cloud.tags).toEqual([]);
-    },
-  );
+  test.each(["beforeTagCreate", "beforeDropletCreate"])("a stop during %s waits for the last attachment and cleans up after the grant moves", async (stage) => {
+    const original = await sharedConnection();
+    const access = { ...binding(), connection: original };
+    await grantShared({ connection: original, grants: [poolGrant] });
+    const gate = pauseRequest();
+    cloud[stage] = gate.pause;
+    const start = action("workers:createBound", { ...access, spec: SPEC });
+    try {
+      await gate.arrived;
+      expect(await action("workers:removeBound", { ...access, worker })).toMatchObject({
+        status: "refused",
+        reason: expect.stringContaining("removal is queued"),
+      });
+      const pending = first(await workers());
+      expect(pending).toMatchObject({ state: "failed", provisioning: true, maybeMachineRemovedAt: Option.none(), maybeDropletId: Option.none() });
+      await grantShared({ connection: original, grants: [] });
+      await allow([poolGrant]);
+      await action("records:removeMachine", { tag: pending.tag, connection: original });
+      expect(cloud.writes.some((call) => call.startsWith("DELETE"))).toBe(false);
+      cloud.apiCredentials.clear();
+    } finally {
+      gate.release();
+    }
+    expect(await start).toMatchObject({ status: "refused" });
+    await t.finishAllScheduledFunctions(() => {});
+    const ended = first(await workers());
+    expect(ended).toMatchObject({ maybeConnection: Option.some(original), state: "failed", maybeMachineRemovedAt: Option.some(expect.any(Number)) });
+    expect(Option.isSome(ended.maybeFirewallId)).toBe(true);
+    if (stage === "beforeDropletCreate") expect(Option.isSome(ended.maybeDropletId)).toBe(true);
+    else expect(cloud.writes).not.toContain("POST /v2/droplets");
+    expect([...cloud.apiCredentials]).toEqual(["shared"]);
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(cloud.tags).toEqual([]);
+  });
 
   test("an accepted report before attachment keeps its result and schedules removal on attachment", async () => {
     await allow([poolGrant]);
@@ -1242,10 +1461,16 @@ describe("workers bound to a named pool", () => {
         }
         expect(Date.now()).toBeLessThan(pending.deadline);
         expect(cloud.writes).toEqual([
-          `DELETE /v2/droplets/${droplet.id}`, `DELETE /v2/firewalls/${known(pending.maybeFirewallId)}`, `DELETE /v2/tags/${pending.tag}`,
+          `DELETE /v2/droplets/${droplet.id}`,
+          `DELETE /v2/firewalls/${known(pending.maybeFirewallId)}`,
+          `DELETE /v2/tags/${pending.tag}`,
         ]);
       }
-      expect(first(await workers())).toMatchObject({ state: "failed", maybeDropletId: Option.some(expect.any(Number)), maybeMachineRemovedAt: Option.some(expect.any(Number)) });
+      expect(first(await workers())).toMatchObject({
+        state: "failed",
+        maybeDropletId: Option.some(expect.any(Number)),
+        maybeMachineRemovedAt: Option.some(expect.any(Number)),
+      });
       expect(cloud.droplets).toEqual([]);
       expect(cloud.firewalls).toEqual([]);
       expect(cloud.tags).toEqual([]);
@@ -1279,8 +1504,10 @@ describe("workers bound to a named pool", () => {
       expect(cloud.writes).toEqual([]);
       expect(isRemoved(first(await workers()))).toBe(false);
       const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
-      expect(scheduled.filter(({ state }) => state.kind === "pending").map(({ args, scheduledTime }) => ({ args, scheduledTime })))
-        .toContainEqual({ args: [{ tag: record.tag, connection: original, retry: 1 }], scheduledTime: Date.now() + 60_000 });
+      expect(scheduled.filter(({ state }) => state.kind === "pending").map(({ args, scheduledTime }) => ({ args, scheduledTime }))).toContainEqual({
+        args: [{ tag: record.tag, connection: original, retry: 1 }],
+        scheduledTime: Date.now() + 60_000,
+      });
       cloud.beforeDropletList = NO_PAUSE;
       gate.release();
       vi.advanceTimersByTime(60_000);
@@ -1288,7 +1515,9 @@ describe("workers bound to a named pool", () => {
       expect([...cloud.apiCredentials]).toEqual(["shared"]);
       expect(cloud.dropletQueries).toEqual([record.tag, record.tag]);
       expect(cloud.writes).toEqual([
-        `DELETE /v2/droplets/${known(record.maybeDropletId)}`, `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`, `DELETE /v2/tags/${record.tag}`,
+        `DELETE /v2/droplets/${known(record.maybeDropletId)}`,
+        `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`,
+        `DELETE /v2/tags/${record.tag}`,
       ]);
       expect(cloud.droplets.map(({ id }) => id)).toEqual([known(sibling.maybeDropletId)]);
       expect(first(await workers())).toMatchObject({ state: "succeeded", maybeMachineRemovedAt: Option.some(expect.any(Number)) });
@@ -1352,7 +1581,10 @@ describe("workers bound to a named pool", () => {
   test("mounts require the exact selected connection and honor read-only and default modes across pools", async () => {
     const shared = await sharedConnection();
     const mount = { ...MOUNT, instance: "inputs/source" };
-    const filesystems = [{ filesystem: mount.instance, path: "/source", readOnly: true }, { filesystem: MOUNT.instance, path: "/cache" }];
+    const filesystems = [
+      { filesystem: mount.instance, path: "/source", readOnly: true },
+      { filesystem: MOUNT.instance, path: "/cache" },
+    ];
     const start = { ...binding(), connection: shared, spec: { ...SPEC, filesystems } };
     cloud.shares.push({ ...share }, { ...share, id: "nfs-2", name: "jive-inputs-source" });
     await allow([poolGrant, MOUNT]);
@@ -1381,7 +1613,9 @@ describe("WORKER_SCOPED_POOL", () => {
   const remove = () => action("workers:remove", { connection, caller: WORKFLOW, id });
   const startWrites = ["POST /v2/tags", "POST /v2/firewalls", "POST /v2/droplets"];
   const removeWrites = (record: WorkerRecord) => [
-    `DELETE /v2/droplets/${known(record.maybeDropletId)}`, `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`, `DELETE /v2/tags/${record.tag}`,
+    `DELETE /v2/droplets/${known(record.maybeDropletId)}`,
+    `DELETE /v2/firewalls/${known(record.maybeFirewallId)}`,
+    `DELETE /v2/tags/${record.tag}`,
   ];
 
   beforeEach(async () => {
@@ -1455,7 +1689,7 @@ describe("WORKER_SCOPED_POOL", () => {
         const fields = Struct.omit(first(await ctx.db.query("workers").collect()), ["_id", "_creationTime"]);
         await ctx.db.insert("workers", { ...fields, worker: `${pool}/concurrent`, tag, ...NO_MACHINE });
       });
-      cloud.droplets.push({ ...source, id: 7, name: "concurrent", tags: source.tags.map((one) => one === active.tag ? tag : one) });
+      cloud.droplets.push({ ...source, id: 7, name: "concurrent", tags: source.tags.map((one) => (one === active.tag ? tag : one)) });
     };
     cloud.writes = [];
     expect(await get(id)).toMatchObject({ status: "found" });
@@ -1463,32 +1697,35 @@ describe("WORKER_SCOPED_POOL", () => {
     expect(cloud.writes).toEqual([]);
   });
 
-  test.each(["", "Decomp", "decomp/run-1", "decomp other"])("that names no pool (%p) refuses every call it would scope, and nothing is swept, made or removed", async (configured) => {
-    expect(await create({ pool })).toMatchObject({ status: "ready" });
-    expect(await create({ pool: "decomp" })).toMatchObject({ status: "ready" });
-    await t.run(async (ctx) => {
-      for (const { _id } of await ctx.db.query("workers").collect()) await ctx.db.patch(_id, { deadline: Date.now() - 120_000 });
-    });
-    const filesystem = `${pool}/cache`;
-    await allow([RUN, { ...RUN, instance: pool }, { ...RUN, permission: "administer" }, ADMINISTER_FILESYSTEMS]);
-    process.env["WORKER_SCOPED_POOL"] = configured;
-    cloud.writes = [];
-    cloud.dropletQueries = [];
-    const call = { connection, caller: WORKFLOW };
-    const refusal = { status: "refused", reason: "DigitalOcean could not scope worker cleanup: WORKER_SCOPED_POOL must name one compute pool" };
-    expect(await create({ pool, name: "run-2" })).toEqual(refusal);
-    expect(await create({ name: "run-2" })).toEqual(refusal);
-    expect(await get(id)).toEqual(refusal);
-    expect(await list()).toEqual(refusal);
-    expect(await remove()).toEqual(refusal);
-    expect(await action("workers:getPlacement", { ...call, id: pool, worker: id })).toEqual(refusal);
-    expect(await action("filesystems:createFresh", { ...call, id: filesystem, region: "nyc2", sizeGib: 50 })).toEqual(refusal);
-    expect(await action("filesystems:getExact", { ...call, id: filesystem, shareId: "nfs-1" })).toEqual(refusal);
-    expect(await action("filesystems:removeExact", { ...call, id: filesystem, shareId: "nfs-1" })).toEqual(refusal);
-    expect(cloud.writes).toEqual([]);
-    expect(cloud.dropletQueries).toEqual([]);
-    expect(cloud.droplets).toHaveLength(2);
-  });
+  test.each(["", "Decomp", "decomp/run-1", "decomp other"])(
+    "that names no pool (%p) refuses every call it would scope, and nothing is swept, made or removed",
+    async (configured) => {
+      expect(await create({ pool })).toMatchObject({ status: "ready" });
+      expect(await create({ pool: "decomp" })).toMatchObject({ status: "ready" });
+      await t.run(async (ctx) => {
+        for (const { _id } of await ctx.db.query("workers").collect()) await ctx.db.patch(_id, { deadline: Date.now() - 120_000 });
+      });
+      const filesystem = `${pool}/cache`;
+      await allow([RUN, { ...RUN, instance: pool }, { ...RUN, permission: "administer" }, ADMINISTER_FILESYSTEMS]);
+      process.env["WORKER_SCOPED_POOL"] = configured;
+      cloud.writes = [];
+      cloud.dropletQueries = [];
+      const call = { connection, caller: WORKFLOW };
+      const refusal = { status: "refused", reason: "DigitalOcean could not scope worker cleanup: WORKER_SCOPED_POOL must name one compute pool" };
+      expect(await create({ pool, name: "run-2" })).toEqual(refusal);
+      expect(await create({ name: "run-2" })).toEqual(refusal);
+      expect(await get(id)).toEqual(refusal);
+      expect(await list()).toEqual(refusal);
+      expect(await remove()).toEqual(refusal);
+      expect(await action("workers:getPlacement", { ...call, id: pool, worker: id })).toEqual(refusal);
+      expect(await action("filesystems:createFresh", { ...call, id: filesystem, region: "nyc2", sizeGib: 50 })).toEqual(refusal);
+      expect(await action("filesystems:getExact", { ...call, id: filesystem, shareId: "nfs-1" })).toEqual(refusal);
+      expect(await action("filesystems:removeExact", { ...call, id: filesystem, shareId: "nfs-1" })).toEqual(refusal);
+      expect(cloud.writes).toEqual([]);
+      expect(cloud.dropletQueries).toEqual([]);
+      expect(cloud.droplets).toHaveLength(2);
+    },
+  );
 
   test("a placement is read under a grant on the pool alone, whatever else is granted", async () => {
     await allow([{ ...RUN, instance: pool }]);
@@ -1499,7 +1736,13 @@ describe("WORKER_SCOPED_POOL", () => {
 
     cloud.apiCredentials.clear();
     const denied = { status: "refused", reason: `${WORKFLOW.holder} has no grant of "run" on the worker "${pool}"` };
-    for (const grants of [[], [RUN], [{ ...RUN, instance: id }], [RUN, { ...RUN, instance: id }, { ...RUN, instance: "decomp" }], [{ ...RUN, instance: pool, permission: "administer" }]]) {
+    for (const grants of [
+      [],
+      [RUN],
+      [{ ...RUN, instance: id }],
+      [RUN, { ...RUN, instance: id }, { ...RUN, instance: "decomp" }],
+      [{ ...RUN, instance: pool, permission: "administer" }],
+    ]) {
       await allow(grants);
       expect(await placement(pool)).toEqual(denied);
     }
@@ -1530,7 +1773,7 @@ describe("WORKER_SCOPED_POOL", () => {
     cloud.writes = [];
     const droplet = first(cloud.droplets);
     const original = droplet.tags;
-    droplet.tags = original.map((tag) => tag === record.tag ? "jive-worker-cccccccccccccccccccccccc" : tag);
+    droplet.tags = original.map((tag) => (tag === record.tag ? "jive-worker-cccccccccccccccccccccccc" : tag));
     await action("records:removeMachine", { tag: record.tag });
     expect(await remove()).toMatchObject({ status: "refused" });
     await get(id);
@@ -1554,9 +1797,14 @@ describe("WORKER_SCOPED_POOL", () => {
     const [scoped, sibling] = firstTwo(await workers());
     const firewall = first(cloud.firewalls);
     // Put the target on the second page. Missing the page would bypass the attachment check.
-    cloud.firewalls.unshift(...Array.from({ length: 200 }, (_, index) => ({
-      ...firewall, id: `other-${index}`, name: `other-${index}`, tags: ["other"],
-    })));
+    cloud.firewalls.unshift(
+      ...Array.from({ length: 200 }, (_, index) => ({
+        ...firewall,
+        id: `other-${index}`,
+        name: `other-${index}`,
+        tags: ["other"],
+      })),
+    );
     firewall.dropletIds = [known(scoped.maybeDropletId), known(sibling.maybeDropletId)];
     cloud.writes = [];
     expect(await remove()).toMatchObject({ status: "refused" });
@@ -1602,8 +1850,14 @@ describe("scoped filesystem proof", () => {
   const grant = { ...ADMINISTER_FILESYSTEMS, instance: id };
   const createFresh = () => action("filesystems:createFresh", { connection, caller: admin, id, region: "nyc2", sizeGib: 50 });
   const foreignShare = {
-    id: "50000000-0000-4000-8000-000000000001", name: "jive-jive-compute-test-filesystem-proof",
-    region: "nyc2", sizeGib: 50, status: "ACTIVE", maybeHost: Option.some("10.10.0.6"), mountPath: "/foreign", vpcIds: ["vpc-nyc2"],
+    id: "50000000-0000-4000-8000-000000000001",
+    name: "jive-jive-compute-test-filesystem-proof",
+    region: "nyc2",
+    sizeGib: 50,
+    status: "ACTIVE",
+    maybeHost: Option.some("10.10.0.6"),
+    mountPath: "/foreign",
+    vpcIds: ["vpc-nyc2"],
   };
   const target = (shareId: string) => ({ connection, caller: admin, id, shareId });
   const receipts = () => t.run((ctx) => ctx.db.query("freshShares").collect());
@@ -1620,7 +1874,10 @@ describe("scoped filesystem proof", () => {
     { timing: "is returned with HTTP 200", duringCreate: true, status: 200 },
   ])("refuses ownership when a share $timing", async ({ duringCreate, status }) => {
     cloud.existingShareReplyStatus = status;
-    if (duringCreate) cloud.beforeShareCreate = () => { cloud.shares.push({ ...foreignShare }); };
+    if (duringCreate)
+      cloud.beforeShareCreate = () => {
+        cloud.shares.push({ ...foreignShare });
+      };
     else cloud.shares.push({ ...foreignShare });
     expect(await createFresh()).toMatchObject({ status: "refused" });
     expect(await receipts()).toEqual([]);
@@ -1685,12 +1942,19 @@ describe("scoped filesystem proof", () => {
 
   test("refuses the receipt on a second connection to the same team even with an exact grant", async () => {
     const shareId = createdShare(await createFresh());
-    const shared = connectedAs(await action("connection:connectShared", {
-      owner: "sam", uses: [{ organization: ORGANIZATION, reach: [pool] }],
-      blob: consent({ code: SHARED_CODE }), requested: OFFERED_TYPES,
-    }));
+    const shared = connectedAs(
+      await action("connection:connectShared", {
+        owner: "sam",
+        uses: [{ organization: ORGANIZATION, reach: [pool] }],
+        blob: consent({ code: SHARED_CODE }),
+        requested: OFFERED_TYPES,
+      }),
+    );
     await mutation("connection:allow", {
-      connection: shared, organization: ORGANIZATION, holder: admin.holder, grants: [{ ...grant, immutableId: shareId }],
+      connection: shared,
+      organization: ORGANIZATION,
+      holder: admin.holder,
+      grants: [{ ...grant, immutableId: shareId }],
     });
     cloud.apiCredentials.clear();
     const targetOnShared = { ...target(shareId), connection: shared };
@@ -1703,7 +1967,10 @@ describe("scoped filesystem proof", () => {
   test("reads the bound worker's exact region and VPC and only deletes the recorded share", async () => {
     const shareId = createdShare(await createFresh());
     first(cloud.shares).status = "ACTIVE";
-    await allow([{ ...RUN, instance: pool }, { ...MOUNT, instance: id, immutableId: shareId }]);
+    await allow([
+      { ...RUN, instance: pool },
+      { ...MOUNT, instance: id, immutableId: shareId },
+    ]);
     const worker = `${pool}/${SPEC.name}`;
     const call = { connection, caller: WORKFLOW, id: pool };
     const spec = { ...SPEC, pool, filesystems: [{ filesystem: id, path: "/proof", readOnly: true }] };
@@ -1738,10 +2005,15 @@ describe("scoped filesystem proof", () => {
     cloud.apiCredentials.clear();
     expect(await createFresh()).toMatchObject({ status: "refused", reason: expect.stringContaining("requires the configured worker pool") });
     for (const operation of ["filesystems:getExact", "filesystems:removeExact"]) {
-      expect(await action(operation, target(shareId))).toEqual({ status: "refused", reason: "an exact filesystem operation requires the configured worker pool" });
+      expect(await action(operation, target(shareId))).toEqual({
+        status: "refused",
+        reason: "an exact filesystem operation requires the configured worker pool",
+      });
     }
-    expect(await action("workers:getPlacement", { connection, caller: WORKFLOW, id: pool, worker: `${pool}/run-1` }))
-      .toEqual({ status: "refused", reason: "worker placement requires the configured worker pool" });
+    expect(await action("workers:getPlacement", { connection, caller: WORKFLOW, id: pool, worker: `${pool}/run-1` })).toEqual({
+      status: "refused",
+      reason: "worker placement requires the configured worker pool",
+    });
     expect(cloud.apiCredentials.size).toBe(0);
     expect(cloud.writes).toEqual([]);
   });
@@ -1749,16 +2021,38 @@ describe("scoped filesystem proof", () => {
 
 describe("filesystems", () => {
   test.each([
-    { name: "refuses a mount granted only on the direct connection", worker: "direct-mount", direct: [RUN, MOUNT], shared: [RUN], maybeMissing: Option.some(MOUNT) },
-    { name: "starts with a mount granted only on the shared connection", worker: "shared-mount", direct: [RUN], shared: [RUN, MOUNT], maybeMissing: Option.none() },
-    { name: "refuses to run with a worker grant only on the direct connection", worker: "direct-run", direct: [RUN, MOUNT], shared: [MOUNT], maybeMissing: Option.some(RUN) },
+    {
+      name: "refuses a mount granted only on the direct connection",
+      worker: "direct-mount",
+      direct: [RUN, MOUNT],
+      shared: [RUN],
+      maybeMissing: Option.some(MOUNT),
+    },
+    {
+      name: "starts with a mount granted only on the shared connection",
+      worker: "shared-mount",
+      direct: [RUN],
+      shared: [RUN, MOUNT],
+      maybeMissing: Option.none(),
+    },
+    {
+      name: "refuses to run with a worker grant only on the direct connection",
+      worker: "direct-run",
+      direct: [RUN, MOUNT],
+      shared: [MOUNT],
+      maybeMissing: Option.some(RUN),
+    },
   ])("a shared connection to the same team $name", async ({ worker, direct, shared, maybeMissing }) => {
     process.env["WORKER_SCOPED_POOL"] = SPEC.pool;
     cloud.shares.push({ ...share });
-    const selected = connectedAs(await action("connection:connectShared", {
-      owner: "sam", uses: [{ organization: ORGANIZATION, reach: [SPEC.pool] }],
-      blob: consent({ code: SHARED_CODE }), requested: OFFERED_TYPES,
-    }));
+    const selected = connectedAs(
+      await action("connection:connectShared", {
+        owner: "sam",
+        uses: [{ organization: ORGANIZATION, reach: [SPEC.pool] }],
+        blob: consent({ code: SHARED_CODE }),
+        requested: OFFERED_TYPES,
+      }),
+    );
     expect(selected).not.toBe(connection);
     expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([
       { connection, account: { id: "team-uuid" } },
@@ -1766,7 +2060,10 @@ describe("filesystems", () => {
     ]);
     await allow(direct);
     await mutation("connection:allow", {
-      connection: selected, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: shared,
+      connection: selected,
+      organization: ORGANIZATION,
+      holder: WORKFLOW.holder,
+      grants: shared,
     });
 
     cloud.apiCredentials.clear();
@@ -1789,8 +2086,9 @@ describe("filesystems", () => {
     await allow([RUN, MOUNT]);
     await allow([ADMINISTER_FILESYSTEMS], "organization:acme");
     const admin = { holder: "organization:acme", organization: ORGANIZATION };
-    expect(await action("filesystems:create", { connection, caller: admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "nyc2" } }))
-      .toMatchObject({ status: "ready", resource: { id: "decomp/compiler-cache", state: "creating" } });
+    expect(
+      await action("filesystems:create", { connection, caller: admin, spec: { pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "nyc2" } }),
+    ).toMatchObject({ status: "ready", resource: { id: "decomp/compiler-cache", state: "creating" } });
     expect(await create({ filesystems: [{ filesystem: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "refused" });
     first(cloud.shares).status = "ACTIVE";
     expect(await create({ filesystems: [{ filesystem: "decomp/compiler-cache", path: "/cache" }] })).toMatchObject({ status: "ready" });
@@ -1805,7 +2103,8 @@ describe("filesystems", () => {
     await allow([RUN, MOUNT]);
     cloud.shares.push({ ...share, maybeHost: Option.none() });
     expect(await create({ filesystems: [{ filesystem: MOUNT.instance, path: "/cache" }] })).toMatchObject({
-      status: "refused", reason: `the filesystem ${MOUNT.instance} isn't ready`,
+      status: "refused",
+      reason: `the filesystem ${MOUNT.instance} isn't ready`,
     });
     expect(cloud.writes).toEqual([]);
   });
@@ -1814,14 +2113,24 @@ describe("filesystems", () => {
     const other = { ...MOUNT, instance: "decomp/other" };
     await allow([RUN, MOUNT, other]);
     cloud.shares.push({ ...share }, { ...share, id: "nfs-2", name: "jive-decomp-other", region: "nyc2" });
-    expect(await create({ filesystems: [{ filesystem: MOUNT.instance, path: "/cache" }, { filesystem: other.instance, path: "/other" }] }))
-      .toMatchObject({ status: "refused", reason: "a worker's filesystems must all be in one region" });
+    expect(
+      await create({
+        filesystems: [
+          { filesystem: MOUNT.instance, path: "/cache" },
+          { filesystem: other.instance, path: "/other" },
+        ],
+      }),
+    ).toMatchObject({ status: "refused", reason: "a worker's filesystems must all be in one region" });
     expect(cloud.writes).toEqual([]);
   });
 
   test("isn't made in a region with no default network", async () => {
     await allow([ADMINISTER_FILESYSTEMS], "organization:acme");
-    const answer = await action("filesystems:create", { connection, caller: { holder: "organization:acme", organization: ORGANIZATION }, spec: { pool: "decomp", name: "far", sizeGib: 50, region: "ams3" } });
+    const answer = await action("filesystems:create", {
+      connection,
+      caller: { holder: "organization:acme", organization: ORGANIZATION },
+      spec: { pool: "decomp", name: "far", sizeGib: 50, region: "ams3" },
+    });
     expect(answer).toMatchObject({ status: "refused", reason: expect.stringContaining("ams3 has no default VPC network yet") });
     expect(cloud.writes).toEqual([]);
   });
@@ -1842,14 +2151,21 @@ describe("filesystems", () => {
     expect(await action("filesystems:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 40 } })).toMatchObject({ status: "refused" });
     expect(await action("filesystems:update", { ...admin, id: "decomp/compiler-cache", changes: { sizeGib: 100 } })).toMatchObject({ status: "inProgress" });
     expect(first(cloud.shares).sizeGib).toBe(100);
-    expect(await action("filesystems:list", { ...admin, parent: { pool: "decomp" } })).toMatchObject({ status: "listed", resources: [{ id: "decomp/compiler-cache", sizeGib: 100 }] });
+    expect(await action("filesystems:list", { ...admin, parent: { pool: "decomp" } })).toMatchObject({
+      status: "listed",
+      resources: [{ id: "decomp/compiler-cache", sizeGib: 100 }],
+    });
     expect(await action("filesystems:remove", { ...admin, id: "decomp/compiler-cache" })).toEqual({ status: "removed" });
     expect(cloud.shares).toEqual([]);
   });
 
   test("a share under DigitalOcean's smallest isn't made", async () => {
     await allow([ADMINISTER_FILESYSTEMS], "organization:acme");
-    const answer = await action("filesystems:create", { connection, caller: { holder: "organization:acme", organization: ORGANIZATION }, spec: { pool: "decomp", name: "small", sizeGib: 10, region: "atl1" } });
+    const answer = await action("filesystems:create", {
+      connection,
+      caller: { holder: "organization:acme", organization: ORGANIZATION },
+      spec: { pool: "decomp", name: "small", sizeGib: 10, region: "atl1" },
+    });
     expect(answer).toMatchObject({ status: "refused" });
     expect(cloud.writes).toEqual([]);
   });
@@ -1857,62 +2173,79 @@ describe("filesystems", () => {
 
 // Register the actual NFS options without attaching the fake endpoint. Run the generated worker commands
 // on one local Docker volume so the second worker can read the first worker's output.
-test.if(Option.contains(Option.fromUndefinedOr(process.env["GITHUB_ACTIONS"]), "true"))("Docker accepts the NFS arguments and enforces worker writes by mount mode", async () => {
-  await allow([RUN, MOUNT]);
-  cloud.shares.push({ ...share });
-  const volume = "jive-ci-" + crypto.randomUUID();
-  const driver = volume + "-nfs";
-  try {
-    for (const mode of [
-      { name: "writer", mount: {}, access: "rw", command: "echo original > /cache/input && cat /cache/input" },
-      { name: "reader", mount: { readOnly: true }, access: "ro",
-        command: "cat /cache/input; if touch /cache/forbidden; then exit 1; fi; test ! -e /cache/forbidden; cat /cache/input" },
-    ]) {
-      expect(await create({
-        name: mode.name, image: "busybox:1.37.0", command: ["sh", "-ec", mode.command],
-        filesystems: [{ filesystem: MOUNT.instance, path: "/cache", ...mode.mount }],
-      })).toMatchObject({ status: "ready" });
-      const lines = last(cloud.droplets).userData.split("\n");
-      const register = the(lines, (line) => line.startsWith("docker volume create "));
-      const run = the(lines, (line) => line.includes(" docker run "));
-      expect(register).toContain(" jive-volume-0 ");
-      expect(run).toContain("source=jive-volume-0,target=/cache");
-      await $`bash -eu -c ${register.replace("jive-volume-0", driver)}`;
-      const options = await $`docker volume inspect -f '{{.Options.type}} {{.Options.o}} {{.Options.device}}' ${driver}`.text();
-      expect(options.trim()).toBe(`nfs4 addr=${known(share.maybeHost)},nfsvers=4.1,${mode.access} :${share.mountPath}`);
-      await $`docker volume rm ${driver}`.quiet();
-      const invocation = run.replace("jive-volume-0", volume).replace("/run/jive/task.env", "/dev/null").replace(' >> "$LOG"', "");
-      const output = await $`bash -eu -c ${"remaining=90; " + invocation}`.text();
-      expect(output).toContain("original");
-      if (mode.access === "ro") expect(output).toContain("Read-only file system");
+test.if(Option.contains(Option.fromUndefinedOr(process.env["GITHUB_ACTIONS"]), "true"))(
+  "Docker accepts the NFS arguments and enforces worker writes by mount mode",
+  async () => {
+    await allow([RUN, MOUNT]);
+    cloud.shares.push({ ...share });
+    const volume = "jive-ci-" + crypto.randomUUID();
+    const driver = volume + "-nfs";
+    try {
+      for (const mode of [
+        { name: "writer", mount: {}, access: "rw", command: "echo original > /cache/input && cat /cache/input" },
+        {
+          name: "reader",
+          mount: { readOnly: true },
+          access: "ro",
+          command: "cat /cache/input; if touch /cache/forbidden; then exit 1; fi; test ! -e /cache/forbidden; cat /cache/input",
+        },
+      ]) {
+        expect(
+          await create({
+            name: mode.name,
+            image: "busybox:1.37.0",
+            command: ["sh", "-ec", mode.command],
+            filesystems: [{ filesystem: MOUNT.instance, path: "/cache", ...mode.mount }],
+          }),
+        ).toMatchObject({ status: "ready" });
+        const lines = last(cloud.droplets).userData.split("\n");
+        const register = the(lines, (line) => line.startsWith("docker volume create "));
+        const run = the(lines, (line) => line.includes(" docker run "));
+        expect(register).toContain(" jive-volume-0 ");
+        expect(run).toContain("source=jive-volume-0,target=/cache");
+        await $`bash -eu -c ${register.replace("jive-volume-0", driver)}`;
+        const options = await $`docker volume inspect -f '{{.Options.type}} {{.Options.o}} {{.Options.device}}' ${driver}`.text();
+        expect(options.trim()).toBe(`nfs4 addr=${known(share.maybeHost)},nfsvers=4.1,${mode.access} :${share.mountPath}`);
+        await $`docker volume rm ${driver}`.quiet();
+        const invocation = run.replace("jive-volume-0", volume).replace("/run/jive/task.env", "/dev/null").replace(' >> "$LOG"', "");
+        const output = await $`bash -eu -c ${"remaining=90; " + invocation}`.text();
+        expect(output).toContain("original");
+        if (mode.access === "ro") expect(output).toContain("Read-only file system");
+      }
+    } finally {
+      await $`docker volume rm ${driver} ${volume}`.quiet().nothrow();
     }
-  } finally {
-    await $`docker volume rm ${driver} ${volume}`.quiet().nothrow();
-  }
-}, 180_000);
+  },
+  180_000,
+);
 
 describe("upgrading a mounted connector in place", () => {
-  const migrate = (args: { connection: string; organization: string }) =>
-    mutation("connection:migrateFilesystems", args);
-  const snapshot = () => t.run(async (ctx) => ({
-    connections: await ctx.db.query("connections").collect(),
-    grants: await ctx.db.query("grants").collect(),
-    uses: await ctx.db.query("connectionUses").collect(),
-    workers: await ctx.db.query("workers").collect(),
-    scheduled: await ctx.db.system.query("_scheduled_functions").collect(),
-  }));
+  const migrate = (args: { connection: string; organization: string }) => mutation("connection:migrateFilesystems", args);
+  const snapshot = () =>
+    t.run(async (ctx) => ({
+      connections: await ctx.db.query("connections").collect(),
+      grants: await ctx.db.query("grants").collect(),
+      uses: await ctx.db.query("connectionUses").collect(),
+      workers: await ctx.db.query("workers").collect(),
+      scheduled: await ctx.db.system.query("_scheduled_functions").collect(),
+    }));
 
   // Reconstruct the old stored spelling without using the new API to authorize a legacy type.
-  const storeOldNames = (connection: string) => t.run(async (ctx) => {
-    const id = connectionIn(ctx, connection);
-    const maybeResources = Option.fromUndefinedOr(known(Option.fromNullOr(await ctx.db.get(id))).resources);
-    if (Option.isSome(maybeResources)) await ctx.db.patch(id, {
-      resources: maybeResources.value.map((ref) => ref.resourceType === "filesystem" ? { ...ref, resourceType: "volume" } : ref),
+  const storeOldNames = (connection: string) =>
+    t.run(async (ctx) => {
+      const id = connectionIn(ctx, connection);
+      const maybeResources = Option.fromUndefinedOr(known(Option.fromNullOr(await ctx.db.get(id))).resources);
+      if (Option.isSome(maybeResources))
+        await ctx.db.patch(id, {
+          resources: maybeResources.value.map((ref) => (ref.resourceType === "filesystem" ? { ...ref, resourceType: "volume" } : ref)),
+        });
+      for (const grant of await ctx.db
+        .query("grants")
+        .withIndex("by_connection_and_holder", (q) => q.eq("connection", id))
+        .collect()) {
+        if (grant.resourceType === "filesystem") await ctx.db.patch(grant._id, { resourceType: "volume" });
+      }
     });
-    for (const grant of await ctx.db.query("grants").withIndex("by_connection_and_holder", (q) => q.eq("connection", id)).collect()) {
-      if (grant.resourceType === "filesystem") await ctx.db.patch(grant._id, { resourceType: "volume" });
-    }
-  });
 
   test("preserves credentials, pins, IDs, active workers and retries without creating another share", async () => {
     cloud.shares.push({ ...share });
@@ -1929,8 +2262,10 @@ describe("upgrading a mounted connector in place", () => {
     expect(await migrate(owner)).toEqual({ grants: 0, resources: 0 });
     expect(await snapshot()).toEqual(expected);
     expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, resources: [WORKER, FILESYSTEM] }]);
-    expect(await action("filesystems:get", { connection, caller: WORKFLOW, id: MOUNT.instance }))
-      .toMatchObject({ status: "found", resource: { id: MOUNT.instance } });
+    expect(await action("filesystems:get", { connection, caller: WORKFLOW, id: MOUNT.instance })).toMatchObject({
+      status: "found",
+      resource: { id: MOUNT.instance },
+    });
     expect(await action("filesystems:remove", { connection, caller: WORKFLOW, id: MOUNT.instance })).toMatchObject({ status: "refused" });
     expect(await create({ filesystems })).toMatchObject({ status: "ready", resource: { id: "decomp/run-1" } });
     expect(cloud.droplets).toHaveLength(1);
@@ -1963,11 +2298,16 @@ describe("upgrading a mounted connector in place", () => {
   });
 
   test("only the shared owner can migrate all uses, preserving separate reach and grants on the same holder", async () => {
-    const uses = [{ organization: "org-a", reach: ["decomp"] }, { organization: "org-b", reach: ["other"] }];
+    const uses = [
+      { organization: "org-a", reach: ["decomp"] },
+      { organization: "org-b", reach: ["other"] },
+    ];
     const shared = connectedAs(await action("connection:connectShared", { owner: "sam", uses, blob: consent({}), requested: OFFERED_TYPES }));
     for (const { organization } of uses) {
       await mutation("connection:allow", {
-        connection: shared, organization, holder: WORKFLOW.holder,
+        connection: shared,
+        organization,
+        holder: WORKFLOW.holder,
         grants: [organization === "org-a" ? MOUNT : ADMINISTER_FILESYSTEMS],
       });
     }
@@ -1982,8 +2322,9 @@ describe("upgrading a mounted connector in place", () => {
     expect(await snapshot()).toEqual(expected);
     cloud.shares.push({ ...share });
     for (const { organization } of uses) {
-      expect(await action("filesystems:get", { connection: shared, caller: { ...WORKFLOW, organization }, id: MOUNT.instance }))
-        .toMatchObject({ status: organization === "org-a" ? "found" : "refused" });
+      expect(await action("filesystems:get", { connection: shared, caller: { ...WORKFLOW, organization }, id: MOUNT.instance })).toMatchObject({
+        status: organization === "org-a" ? "found" : "refused",
+      });
     }
   });
 
@@ -2004,10 +2345,7 @@ describe("upgrading a mounted connector in place", () => {
     expect(await query("connection:schema", {})).toEqual([
       expect.objectContaining({
         provider: "compute",
-        resourceTypes: [
-          expect.objectContaining({ name: "worker", module: "workers" }),
-          expect.objectContaining({ name: "filesystem", module: "filesystems" }),
-        ],
+        resourceTypes: [expect.objectContaining({ name: "worker", module: "workers" }), expect.objectContaining({ name: "filesystem", module: "filesystems" })],
       }),
     ]);
   });
@@ -2015,9 +2353,10 @@ describe("upgrading a mounted connector in place", () => {
 
 describe("the account's status", () => {
   const status = async () => first(await accounts()).status;
-  const endsSoon = () => t.run(async (ctx) => {
-    for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
-  });
+  const endsSoon = () =>
+    t.run(async (ctx) => {
+      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+    });
   const signInAgain = () => action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested: OFFERED_TYPES });
   beforeEach(() => allow([RUN]));
 
@@ -2052,7 +2391,10 @@ describe("the account's status", () => {
   });
 
   test.each([
-    { name: "a missing permission", answer: () => Response.json({ id: "Forbidden", message: "You are not authorized to perform this operation" }, { status: 403 }) },
+    {
+      name: "a missing permission",
+      answer: () => Response.json({ id: "Forbidden", message: "You are not authorized to perform this operation" }, { status: 403 }),
+    },
     { name: "a rate limit", answer: () => Response.json({ id: "too_many_requests" }, { status: 429 }) },
     { name: "an outage", answer: () => new Response("", { status: 503 }) },
   ])("stays connected after $name", async ({ answer }) => {

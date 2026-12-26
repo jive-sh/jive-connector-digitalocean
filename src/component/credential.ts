@@ -32,11 +32,18 @@ export interface DigitalOceanCredential {
 export type SealedCredential = Omit<DigitalOceanCredential, "account"> & { readonly maybeAccount: Option.Option<string> };
 
 const Consent = Schema.Struct({
-  code: Schema.NonEmptyString, verifier: Schema.NonEmptyString, redirectUri: Schema.NonEmptyString,
+  code: Schema.NonEmptyString,
+  verifier: Schema.NonEmptyString,
+  redirectUri: Schema.NonEmptyString,
   inputs: Schema.Struct({ region: Schema.Literals(NFS_REGIONS) }),
 });
 const Stored = Schema.Struct({
-  accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, maybeAccount: Schema.OptionFromOptionalKey(Schema.NonEmptyString), region: Schema.NonEmptyString,
+  accessToken: Schema.NonEmptyString,
+  refreshToken: Schema.NonEmptyString,
+  expiresAt: Schema.Number,
+  clientId: Schema.NonEmptyString,
+  maybeAccount: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+  region: Schema.NonEmptyString,
 }).pipe(Schema.encodeKeys({ maybeAccount: "account" }));
 
 const decodeConsent = Schema.decodeUnknownOption(Schema.fromJsonString(Consent));
@@ -47,7 +54,14 @@ export const consentOfBlob = (blob: string): Option.Option<ConsentBlob> => decod
 export const credentialOfBlob = (blob: string): Option.Option<SealedCredential> => decodeStored(blob);
 /** The text a connection seals, which `credentialOfBlob` reads back. */
 export const blobOfCredential = ({ accessToken, refreshToken, expiresAt, clientId, maybeAccount, region }: SealedCredential): string =>
-  JSON.stringify({ accessToken, refreshToken, expiresAt, clientId, ...Option.match(maybeAccount, { onNone: () => ({}), onSome: (account) => ({ account }) }), region });
+  JSON.stringify({
+    accessToken,
+    refreshToken,
+    expiresAt,
+    clientId,
+    ...Option.match(maybeAccount, { onNone: () => ({}), onSome: (account) => ({ account }) }),
+    region,
+  });
 
 /** One resource type of one provider a person checks on the connector's page. */
 export interface RequestedResource {
@@ -116,17 +130,34 @@ type ResourceType = keyof (typeof compute)["resourceTypes"];
 const SCOPES_OF_TYPE: Record<ResourceType, ReadonlyArray<Scope>> = {
   worker: [
     { resource: "account", action: "read" },
-    { resource: "droplet", action: "create" }, { resource: "droplet", action: "read" }, { resource: "droplet", action: "delete" },
-    { resource: "firewall", action: "create" }, { resource: "firewall", action: "read" }, { resource: "firewall", action: "delete" },
-    { resource: "tag", action: "create" }, { resource: "tag", action: "read" }, { resource: "tag", action: "delete" },
-    { resource: "regions", action: "read" }, { resource: "sizes", action: "read" }, { resource: "image", action: "read" },
-    { resource: "snapshot", action: "read" }, { resource: "actions", action: "read" }, { resource: "vpc", action: "read" },
+    { resource: "droplet", action: "create" },
+    { resource: "droplet", action: "read" },
+    { resource: "droplet", action: "delete" },
+    { resource: "firewall", action: "create" },
+    { resource: "firewall", action: "read" },
+    { resource: "firewall", action: "delete" },
+    { resource: "tag", action: "create" },
+    { resource: "tag", action: "read" },
+    { resource: "tag", action: "delete" },
+    { resource: "regions", action: "read" },
+    { resource: "sizes", action: "read" },
+    { resource: "image", action: "read" },
+    { resource: "snapshot", action: "read" },
+    { resource: "actions", action: "read" },
+    { resource: "vpc", action: "read" },
   ],
   filesystem: [
     { resource: "account", action: "read" },
-    { resource: "nfs", action: "create" }, { resource: "nfs", action: "read" }, { resource: "nfs", action: "update" }, { resource: "nfs", action: "delete" },
-    { resource: "droplet", action: "read" }, { resource: "regions", action: "read" }, { resource: "sizes", action: "read" },
-    { resource: "image", action: "read" }, { resource: "snapshot", action: "read" }, { resource: "actions", action: "read" },
+    { resource: "nfs", action: "create" },
+    { resource: "nfs", action: "read" },
+    { resource: "nfs", action: "update" },
+    { resource: "nfs", action: "delete" },
+    { resource: "droplet", action: "read" },
+    { resource: "regions", action: "read" },
+    { resource: "sizes", action: "read" },
+    { resource: "image", action: "read" },
+    { resource: "snapshot", action: "read" },
+    { resource: "actions", action: "read" },
     { resource: "vpc", action: "read" },
   ],
 };
@@ -136,14 +167,15 @@ export const OFFERED_TYPES: ReadonlyArray<RequestedResource> = Object.keys(SCOPE
 
 /** Derive coverage from the provider's token response, independently of what the user requested. */
 export const resourcesCoveredBy = (scopes: ReadonlySet<string>): ReadonlyArray<RequestedResource> =>
-  OFFERED_TYPES.filter(({ resourceType }) =>
-    isOffered(resourceType) && SCOPES_OF_TYPE[resourceType].every(({ resource, action }) => scopes.has(`${resource}:${action}`)));
+  OFFERED_TYPES.filter(
+    ({ resourceType }) => isOffered(resourceType) && SCOPES_OF_TYPE[resourceType].every(({ resource, action }) => scopes.has(`${resource}:${action}`)),
+  );
 
 const isOffered = (resourceType: string): resourceType is ResourceType => Object.hasOwn(SCOPES_OF_TYPE, resourceType);
 
 /** The words with `last` before the last one: "a", "a and b", "a, b and c". */
 const joined = ({ words, last }: { readonly words: ReadonlyArray<string>; readonly last: string }): string =>
-  Arr.matchRight(words, { onEmpty: () => "", onNonEmpty: (before, end) => before.length === 0 ? end : `${before.join(", ")}${last}${end}` });
+  Arr.matchRight(words, { onEmpty: () => "", onNonEmpty: (before, end) => (before.length === 0 ? end : `${before.join(", ")}${last}${end}`) });
 const listed = (words: ReadonlyArray<string>): string => joined({ words, last: " and " });
 
 /**
@@ -151,12 +183,19 @@ const listed = (words: ReadonlyArray<string>): string => joined({ words, last: "
  * grouped by what it may do to them, then those it may only see.
  */
 const warningOf = (scopes: ReadonlyArray<Scope>): string => {
-  const actionsOf = (resource: ScopeResource) => ACTION_ORDER.filter((action) => scopes.some((scope) => scope.resource === resource && scope.action === action));
+  const actionsOf = (resource: ScopeResource) =>
+    ACTION_ORDER.filter((action) => scopes.some((scope) => scope.resource === resource && scope.action === action));
   const resources = RESOURCE_ORDER.filter((resource) => actionsOf(resource).length > 0);
   const changed = new Map<string, Array<string>>();
   for (const resource of resources.filter((one) => actionsOf(one).some((action) => action !== "read"))) {
     const verbs = listed(actionsOf(resource).map((action) => SCOPE_ACTIONS[action]));
-    changed.set(verbs, [...pipe(Option.fromUndefinedOr(changed.get(verbs)), Option.getOrElse(() => [])), SCOPE_RESOURCES[resource]]);
+    changed.set(verbs, [
+      ...pipe(
+        Option.fromUndefinedOr(changed.get(verbs)),
+        Option.getOrElse(() => []),
+      ),
+      SCOPE_RESOURCES[resource],
+    ]);
   }
   const seen = resources.filter((resource) => actionsOf(resource).every((action) => action === "read")).map((resource) => SCOPE_RESOURCES[resource]);
   const clauses = [...changed].map(([verbs, nouns]) => `${verbs} ${listed(nouns)}`);
@@ -180,8 +219,7 @@ export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray
   });
   const wanted = types.flatMap((type) => SCOPES_OF_TYPE[type]);
   const scopes = RESOURCE_ORDER.flatMap((resource) =>
-    ACTION_ORDER
-      .filter((action) => wanted.some((scope) => scope.resource === resource && scope.action === action))
-      .map((action) => ({ resource, action })));
+    ACTION_ORDER.filter((action) => wanted.some((scope) => scope.resource === resource && scope.action === action)).map((action) => ({ resource, action })),
+  );
   return { request: { scopes: scopes.map(({ resource, action }) => `${resource}:${action}`) }, warning: warningOf(scopes) };
 };

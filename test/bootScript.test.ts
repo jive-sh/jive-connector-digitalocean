@@ -5,8 +5,14 @@ import { dockerNetwork, firewallRules, refusalOfPolicy, type NetworkPolicy } fro
 import { cheapestSize } from "../src/component/sizes";
 
 const INPUT: BootScriptInput = {
-  workerId: "jive-worker-abc", image: "ghcr.io/open-empires/gate-compile:1.0.0", command: ["compile", "it's"], environment: { STEP: "compile" },
-  filesystems: [], network: { kind: "none" }, deadline: Date.parse("2026-12-02T08:00:00Z"), reportUrl: "https://acme.convex.site/jive/worker-report",
+  workerId: "jive-worker-abc",
+  image: "ghcr.io/open-empires/gate-compile:1.0.0",
+  command: ["compile", "it's"],
+  environment: { STEP: "compile" },
+  filesystems: [],
+  network: { kind: "none" },
+  deadline: Date.parse("2026-12-02T08:00:00Z"),
+  reportUrl: "https://acme.convex.site/jive/worker-report",
   reportSecret: "a".repeat(64),
 };
 const MOUNT = { host: "h", exportPath: "/e", containerPath: "/cache", readOnly: false };
@@ -68,11 +74,14 @@ describe("the boot script", () => {
   });
 
   test("each mount has its own access mode in the NFS driver and the container", () => {
-    const script = bootScript({ ...INPUT, filesystems: [
-      { host: "10.1.0.2", exportPath: "/team/input", containerPath: "/input", readOnly: true },
-      { host: "10.1.0.3", exportPath: "/team/cache", containerPath: "/cache", readOnly: false },
-      { host: "10.1.0.4", exportPath: "/team/out", containerPath: "/out", readOnly: false },
-    ] });
+    const script = bootScript({
+      ...INPUT,
+      filesystems: [
+        { host: "10.1.0.2", exportPath: "/team/input", containerPath: "/input", readOnly: true },
+        { host: "10.1.0.3", exportPath: "/team/cache", containerPath: "/cache", readOnly: false },
+        { host: "10.1.0.4", exportPath: "/team/out", containerPath: "/out", readOnly: false },
+      ],
+    });
     expect(script).toContain("--opt 'o=addr=10.1.0.2,nfsvers=4.1,ro' --opt 'device=:/team/input' jive-volume-0 ");
     expect(script).toContain("--opt 'o=addr=10.1.0.3,nfsvers=4.1,rw' --opt 'device=:/team/cache' jive-volume-1 ");
     expect(script).toContain("--opt 'o=addr=10.1.0.4,nfsvers=4.1,rw' --opt 'device=:/team/out' jive-volume-2 ");
@@ -82,7 +91,11 @@ describe("the boot script", () => {
   });
 
   test("is a script bash reads, for each kind of network", async () => {
-    for (const network of [{ kind: "none" }, { kind: "internet" }, { kind: "addresses", addresses: ["10.0.0.0/8"], ports: [443] }] satisfies Array<NetworkPolicy>) {
+    for (const network of [
+      { kind: "none" },
+      { kind: "internet" },
+      { kind: "addresses", addresses: ["10.0.0.0/8"], ports: [443] },
+    ] satisfies Array<NetworkPolicy>) {
       const checked = Bun.spawnSync(["bash", "-n"], { stdin: new TextEncoder().encode(bootScript({ ...INPUT, network })) });
       expect(checked.exitCode).toBe(0);
     }
@@ -118,7 +131,10 @@ describe("the network a step's kind allows", () => {
   test("none: the host may use HTTPS and DNS and reach its filesystems' NFS, and the container gets no network", () => {
     const { outbound } = firewallRules({ policy: { kind: "none" }, filesystemHosts: ["10.1.1.1"] });
     expect(outbound.map(({ protocol, maybePorts, addresses }) => `${protocol}:${Option.getOrThrow(maybePorts)}:${addresses.join(",")}`)).toEqual([
-      "tcp:443:0.0.0.0/0,::/0", "udp:53:0.0.0.0/0,::/0", "tcp:53:0.0.0.0/0,::/0", "tcp:2049:10.1.1.1/32",
+      "tcp:443:0.0.0.0/0,::/0",
+      "udp:53:0.0.0.0/0,::/0",
+      "tcp:53:0.0.0.0/0,::/0",
+      "tcp:2049:10.1.1.1/32",
     ]);
     expect(dockerNetwork({ kind: "none" })).toEqual({ setup: [], runArguments: ["--network", "none"] });
   });

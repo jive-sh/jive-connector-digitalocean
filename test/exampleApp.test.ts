@@ -16,7 +16,10 @@ const report = actionGeneric({
 });
 const app = () => {
   const t = convexTest(defineSchema({}), { "/convex/_generated/api.js": async () => ({}), "/convex/http.ts": () => import("../example/convex/http") });
-  t.registerComponent("computeDigitalocean", defineSchema({}), { "/convex/_generated/api.js": async () => ({}), "/convex/reports.ts": async () => ({ report }) });
+  t.registerComponent("computeDigitalocean", defineSchema({}), {
+    "/convex/_generated/api.js": async () => ({}),
+    "/convex/reports.ts": async () => ({ report }),
+  });
   return t;
 };
 const post = async (body: string) => {
@@ -27,7 +30,9 @@ const BODY = { worker: "jive-worker-abc", secret: "right", exitCode: 0, timedOut
 /** An object with a null field, from its JSON. */
 const wire = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
 
-beforeEach(() => { taken.length = 0; });
+beforeEach(() => {
+  taken.length = 0;
+});
 
 describe("the route a worker's droplet posts its result to", () => {
   test.each([

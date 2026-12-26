@@ -12,9 +12,16 @@ const workerOperations = {
     requires: "run",
     authorizeOn: "createdIn",
     args: { worker: v.string() },
-    returns: v.union(v.object({
-      status: v.literal("found"), dropletId: v.number(), region: v.string(), vpcId: v.string(),
-    }), missing, refused),
+    returns: v.union(
+      v.object({
+        status: v.literal("found"),
+        dropletId: v.number(),
+        region: v.string(),
+        vpcId: v.string(),
+      }),
+      missing,
+      refused,
+    ),
   },
 } as const;
 
@@ -29,9 +36,17 @@ const filesystemOperations = {
     ...OPERATION_DEFAULTS,
     requires: "administer",
     args: { shareId },
-    returns: v.union(v.object({
-      status: v.literal("found"), shareId, region: v.string(), vpcIds: v.array(v.string()), ready: v.boolean(),
-    }), missing, refused),
+    returns: v.union(
+      v.object({
+        status: v.literal("found"),
+        shareId,
+        region: v.string(),
+        vpcIds: v.array(v.string()),
+        ready: v.boolean(),
+      }),
+      missing,
+      refused,
+    ),
   },
   removeExact: {
     ...OPERATION_DEFAULTS,

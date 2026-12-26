@@ -11,7 +11,11 @@ const report = pipe(
 );
 
 const Report = Schema.Struct({
-  worker: Schema.String, secret: Schema.String, exitCode: Schema.NullOr(Schema.Number), timedOut: Schema.Boolean, outputBase64: Schema.String,
+  worker: Schema.String,
+  secret: Schema.String,
+  exitCode: Schema.NullOr(Schema.Number),
+  timedOut: Schema.Boolean,
+  outputBase64: Schema.String,
 });
 const isAccepted = Schema.is(Schema.Struct({ status: Schema.Literal("accepted") }));
 const answer = (status: number): Response => HttpServerResponse.toWeb(HttpServerResponse.empty({ status }));
@@ -25,7 +29,13 @@ http.route({
   path: "/jive/worker-report",
   method: "POST",
   handler: httpActionGeneric(async (ctx, request) => {
-    const maybeBody = await Effect.runPromise(pipe(Effect.tryPromise(() => request.json()), Effect.flatMap(Schema.decodeUnknownEffect(Report)), Effect.option));
+    const maybeBody = await Effect.runPromise(
+      pipe(
+        Effect.tryPromise(() => request.json()),
+        Effect.flatMap(Schema.decodeUnknownEffect(Report)),
+        Effect.option,
+      ),
+    );
     if (Option.isNone(maybeBody)) return answer(400);
     const taken: unknown = await ctx.runAction(report, maybeBody.value);
     return answer(isAccepted(taken) ? 204 : 403);

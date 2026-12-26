@@ -93,7 +93,11 @@ export interface IDigitalOceanApi {
   }): Effect.fn.Return<Droplet, DigitalOceanRequestFailed>;
   getDroplet(input: { readonly token: string; readonly id: number }): Effect.fn.Return<Option.Option<Droplet>, DigitalOceanRequestFailed>;
   /** The droplets carrying the tag: every one, or those on the first page. */
-  dropletsTagged(input: { readonly token: string; readonly tag: string; readonly allPages: boolean }): Effect.fn.Return<ReadonlyArray<Droplet>, DigitalOceanRequestFailed>;
+  dropletsTagged(input: {
+    readonly token: string;
+    readonly tag: string;
+    readonly allPages: boolean;
+  }): Effect.fn.Return<ReadonlyArray<Droplet>, DigitalOceanRequestFailed>;
   /** Succeeds when the droplet is gone, already gone included. */
   deleteDroplet(input: { readonly token: string; readonly id: number }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   createFirewall(input: {
@@ -112,10 +116,22 @@ export interface IDigitalOceanApi {
   /** Deletes a tag; one already gone counts as done. */
   deleteTag(input: { readonly token: string; readonly name: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   /** `fresh`: only an answer that says DigitalOcean made the share now, HTTP 201, succeeds. */
-  createShare(input: { readonly token: string; readonly name: string; readonly region: string; readonly sizeGib: number; readonly vpcIds: ReadonlyArray<string>; readonly fresh: boolean }): Effect.fn.Return<Share, DigitalOceanRequestFailed>;
+  createShare(input: {
+    readonly token: string;
+    readonly name: string;
+    readonly region: string;
+    readonly sizeGib: number;
+    readonly vpcIds: ReadonlyArray<string>;
+    readonly fresh: boolean;
+  }): Effect.fn.Return<Share, DigitalOceanRequestFailed>;
   getShare(input: { readonly token: string; readonly id: string; readonly region: string }): Effect.fn.Return<Option.Option<Share>, DigitalOceanRequestFailed>;
   shares(input: { readonly token: string; readonly maybeRegion: Option.Option<string> }): Effect.fn.Return<ReadonlyArray<Share>, DigitalOceanRequestFailed>;
-  resizeShare(input: { readonly token: string; readonly id: string; readonly region: string; readonly sizeGib: number }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
+  resizeShare(input: {
+    readonly token: string;
+    readonly id: string;
+    readonly region: string;
+    readonly sizeGib: number;
+  }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   /** Succeeds when the share is gone, already gone included. */
   deleteShare(input: { readonly token: string; readonly id: string; readonly region: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
 }

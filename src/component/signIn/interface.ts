@@ -29,11 +29,15 @@ export interface DigitalOceanTokens {
  */
 export interface IDigitalOceanSignIn {
   /** Trades the code DigitalOcean sent to the redirect for tokens, proving the sign-in started here with the verifier. */
-  exchangeCode(input: { readonly clientId: string; readonly redirectUri: string; readonly code: string; readonly codeVerifier: string }): Effect.Effect<DigitalOceanTokens, SignInFailed>;
+  exchangeCode(input: {
+    readonly clientId: string;
+    readonly redirectUri: string;
+    readonly code: string;
+    readonly codeVerifier: string;
+  }): Effect.Effect<DigitalOceanTokens, SignInFailed>;
   /** Renews the tokens. DigitalOcean takes a refresh token once and ends the access token it came with. */
   refresh(input: { readonly clientId: string; readonly refreshToken: string }): Effect.Effect<DigitalOceanTokens, SignInFailed>;
   /** Ends the access token at DigitalOcean, so a disconnected sign-in is useless. */
   revoke(input: { readonly accessToken: string }): Effect.Effect<void, SignInFailed>;
 }
 export class DigitalOceanSignIn extends Context.Service<DigitalOceanSignIn, IDigitalOceanSignIn>()("DigitalOceanSignIn") {}
-

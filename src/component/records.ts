@@ -4,8 +4,22 @@ import { Array as Arr, Effect, Equal, Option, Schema, Struct, pipe } from "effec
 import type { SystemFailure } from "jive-abstract-connector";
 import { connector, system } from "./connector";
 import {
-  acceptReportArgs, attachMachineArgs, endArgs, findArgs, freshShareArgs, identifyDropletArgs, inPoolArgs, insertArgs, machineRemovedArgs,
-  outputTextArgs, recordFreshShareArgs, records, removeMachineArgs, stopProvisioningArgs, tagArgs, withMachinesArgs,
+  acceptReportArgs,
+  attachMachineArgs,
+  endArgs,
+  findArgs,
+  freshShareArgs,
+  identifyDropletArgs,
+  inPoolArgs,
+  insertArgs,
+  machineRemovedArgs,
+  outputTextArgs,
+  recordFreshShareArgs,
+  records,
+  removeMachineArgs,
+  stopProvisioningArgs,
+  tagArgs,
+  withMachinesArgs,
 } from "./recordFunctions";
 import { workerRecordOf, workerTagged, type WorkerRecord } from "./workerRecord";
 import { DEADLINE_GRACE_MS, hasEnded } from "./workerScope";
@@ -20,13 +34,24 @@ import { internalAction, internalMutation, internalQuery, type QueryCtx } from "
 type State = WorkerRecord["state"];
 
 /** The columns that hold null until there is something to say. A write that leaves one empty takes it from here. */
-const EMPTY = Schema.encodeSync(Schema.Struct({
-  dropletId: Schema.OptionFromNullOr(Schema.Number), firewallId: Schema.OptionFromNullOr(Schema.String),
-  reportSecretHash: Schema.OptionFromNullOr(Schema.String), exitCode: Schema.OptionFromNullOr(Schema.Number),
-  output: Schema.OptionFromNullOr(Schema.Never), endedAt: Schema.OptionFromNullOr(Schema.Number), machineRemovedAt: Schema.OptionFromNullOr(Schema.Number),
-}))({
-  dropletId: Option.none(), firewallId: Option.none(), reportSecretHash: Option.none(), exitCode: Option.none(),
-  output: Option.none(), endedAt: Option.none(), machineRemovedAt: Option.none(),
+const EMPTY = Schema.encodeSync(
+  Schema.Struct({
+    dropletId: Schema.OptionFromNullOr(Schema.Number),
+    firewallId: Schema.OptionFromNullOr(Schema.String),
+    reportSecretHash: Schema.OptionFromNullOr(Schema.String),
+    exitCode: Schema.OptionFromNullOr(Schema.Number),
+    output: Schema.OptionFromNullOr(Schema.Never),
+    endedAt: Schema.OptionFromNullOr(Schema.Number),
+    machineRemovedAt: Schema.OptionFromNullOr(Schema.Number),
+  }),
+)({
+  dropletId: Option.none(),
+  firewallId: Option.none(),
+  reportSecretHash: Option.none(),
+  exitCode: Option.none(),
+  output: Option.none(),
+  endedAt: Option.none(),
+  machineRemovedAt: Option.none(),
 });
 const encodeRemoval = Schema.encodeSync(Schema.Tuple([Schema.Literal("machineRemovedAt"), Schema.OptionFromNullOr(Schema.Number)]));
 
@@ -45,13 +70,21 @@ const failureField = (maybeFailure: Option.Option<string>) => Option.match(maybe
 export const find = internalQuery({
   args: findArgs.fields,
   handler: (ctx, { organization, worker }) =>
-    ctx.db.query("workers").withIndex("by_organization_and_worker", (q) => q.eq("organization", organization).eq("worker", worker)).unique(),
+    ctx.db
+      .query("workers")
+      .withIndex("by_organization_and_worker", (q) => q.eq("organization", organization).eq("worker", worker))
+      .unique(),
 });
 
 export const ofTag = internalQuery({ args: tagArgs.fields, handler: (ctx, { tag }) => workerTagged(ctx, tag) });
 
 const freshShare = async (ctx: Pick<QueryCtx, "db">, shareId: string): Promise<Option.Option<Doc<"freshShares">>> =>
-  Option.fromNullOr(await ctx.db.query("freshShares").withIndex("by_share", (q) => q.eq("shareId", shareId)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("freshShares")
+      .withIndex("by_share", (q) => q.eq("shareId", shareId))
+      .unique(),
+  );
 
 export const recordFreshShare = internalMutation({
   args: recordFreshShareArgs.fields,
@@ -65,8 +98,10 @@ export const recordFreshShare = internalMutation({
 export const recordedFreshShare = internalQuery({
   args: freshShareArgs.fields,
   handler: async (ctx, { shareId, organization, connection, holder, filesystem }) => {
-    const maybeReceipt = Option.filter(await freshShare(ctx, shareId), (receipt) => receipt.organization === organization
-      && receipt.connection === connection && receipt.holder === holder && receipt.filesystem === filesystem);
+    const maybeReceipt = Option.filter(
+      await freshShare(ctx, shareId),
+      (receipt) => receipt.organization === organization && receipt.connection === connection && receipt.holder === holder && receipt.filesystem === filesystem,
+    );
     if (Option.isNone(maybeReceipt)) return;
     return maybeReceipt.value.region;
   },
@@ -76,35 +111,57 @@ export const recordedFreshShare = internalQuery({
 export const withMachines = internalQuery({
   args: withMachinesArgs.fields,
   handler: (ctx, { organization }) =>
-    ctx.db.query("workers").withIndex("by_organization_and_machine_removed", (q) => q.eq("organization", organization).eq(...encodeRemoval(["machineRemovedAt", Option.none()]))).collect(),
+    ctx.db
+      .query("workers")
+      .withIndex("by_organization_and_machine_removed", (q) => q.eq("organization", organization).eq(...encodeRemoval(["machineRemovedAt", Option.none()])))
+      .collect(),
 });
 
 export const inPool = internalQuery({
   args: inPoolArgs.fields,
   handler: async (ctx, { organization, pool }) =>
-    (await ctx.db.query("workers").withIndex("by_organization_and_worker", (q) => q.eq("organization", organization)).collect())
-      .filter(({ worker }) => worker.startsWith(`${pool}/`)),
+    (
+      await ctx.db
+        .query("workers")
+        .withIndex("by_organization_and_worker", (q) => q.eq("organization", organization))
+        .collect()
+    ).filter(({ worker }) => worker.startsWith(`${pool}/`)),
 });
 
 /** The record of a worker about to be started; nothing when one of that id already exists, which is never replaced. */
 export const insert = internalMutation({
   args: insertArgs.fields,
   handler: async (ctx, args) => {
-    const maybeExisting = Option.fromNullOr(await ctx.db.query("workers").withIndex("by_organization_and_worker", (q) => q.eq("organization", args.organization).eq("worker", args.worker)).unique());
+    const maybeExisting = Option.fromNullOr(
+      await ctx.db
+        .query("workers")
+        .withIndex("by_organization_and_worker", (q) => q.eq("organization", args.organization).eq("worker", args.worker))
+        .unique(),
+    );
     if (Option.isSome(maybeExisting)) return;
     const maybeConnection = Option.fromUndefinedOr(args.connection);
     const id = await ctx.db.insert("workers", {
       ...EMPTY,
-      organization: args.organization, worker: args.worker, tag: args.tag, caller: args.caller, account: args.account, region: args.region,
+      organization: args.organization,
+      worker: args.worker,
+      tag: args.tag,
+      caller: args.caller,
+      account: args.account,
+      region: args.region,
       ...Option.match(maybeConnection, { onNone: () => ({}), onSome: (connection) => ({ connection, provisioning: true }) }),
-      reportSecretHash: args.reportSecretHash, deadline: args.deadline, state: "starting", createdAt: args.now,
+      reportSecretHash: args.reportSecretHash,
+      deadline: args.deadline,
+      state: "starting",
+      createdAt: args.now,
     });
     // Whoever asks next, or nobody: at the deadline its machine is removed.
     await ctx.scheduler.runAt(args.deadline + DEADLINE_GRACE_MS, records.removeMachine, cleanupTarget({ tag: args.tag, maybeConnection }));
     // Outlive the connector's call limit even if the action dies without a finalizer.
     if (Option.isSome(maybeConnection)) {
       await ctx.scheduler.runAfter(60_000, records.stopProvisioning, {
-        tag: args.tag, connection: maybeConnection.value, failure: "Worker creation was interrupted",
+        tag: args.tag,
+        connection: maybeConnection.value,
+        failure: "Worker creation was interrupted",
       });
     }
     return id;
@@ -120,7 +177,12 @@ export const stopProvisioning = internalMutation({
     const maybeFound = await foundByTag(ctx, tag);
     if (Option.isNone(maybeFound)) return;
     const { row, record } = maybeFound.value;
-    if (!Option.contains(record.maybeConnection, connection) || Option.isSome(record.maybeMachineRemovedAt) || (Option.isSome(maybeFailure) && !record.provisioning)) return;
+    if (
+      !Option.contains(record.maybeConnection, connection) ||
+      Option.isSome(record.maybeMachineRemovedAt) ||
+      (Option.isSome(maybeFailure) && !record.provisioning)
+    )
+      return;
     const now = Date.now();
     const waiting = record.provisioning && Option.isNone(maybeFailure);
     const state: State = now >= record.deadline ? "timedOut" : "failed";
@@ -181,7 +243,11 @@ export const end = internalMutation({
     const maybeFound = await foundByTag(ctx, tag);
     if (Option.isNone(maybeFound) || hasEnded(maybeFound.value.record.state)) return;
     await ctx.db.patch(maybeFound.value.row._id, {
-      state, endedAt: now, ...Struct.pick(EMPTY, ["reportSecretHash"]), ...Struct.pick(args, ["exitCode"]), ...failureField(Option.fromUndefinedOr(args.failure)),
+      state,
+      endedAt: now,
+      ...Struct.pick(EMPTY, ["reportSecretHash"]),
+      ...Struct.pick(args, ["exitCode"]),
+      ...failureField(Option.fromUndefinedOr(args.failure)),
     });
   },
 });
@@ -201,9 +267,12 @@ export const machineRemoved = internalMutation({
     if (Option.isNone(maybeFound)) return;
     const { row, record } = maybeFound.value;
     // A late attachment already queued its own cleanup. A stale listing cannot acknowledge it.
-    if (Option.isNone(record.maybeMachineRemovedAt) && !record.provisioning &&
-      (Option.isNone(record.maybeConnection)
-        || (Equal.equals(record.maybeDropletId, Option.fromNullOr(args.dropletId)) && Equal.equals(record.maybeFirewallId, Option.fromNullOr(args.firewallId))))) {
+    if (
+      Option.isNone(record.maybeMachineRemovedAt) &&
+      !record.provisioning &&
+      (Option.isNone(record.maybeConnection) ||
+        (Equal.equals(record.maybeDropletId, Option.fromNullOr(args.dropletId)) && Equal.equals(record.maybeFirewallId, Option.fromNullOr(args.firewallId))))
+    ) {
       await ctx.db.replace(row._id, { ...Struct.omit(row, ["dropletPending"]), machineRemovedAt: now });
     }
   },
@@ -223,7 +292,13 @@ export const acceptReport = internalMutation({
     if (!Option.exists(record.maybeReportSecretHash, (kept) => sameText(kept, secretHash))) return "refused";
     if (now > record.deadline + DEADLINE_GRACE_MS) return "refused";
     const state: State = timedOut ? "timedOut" : Option.contains(Option.fromNullOr(args.exitCode), 0) ? "succeeded" : "failed";
-    await ctx.db.patch(row._id, { state, ...Struct.pick(timedOut ? EMPTY : args, ["exitCode"]), output, endedAt: now, ...Struct.pick(EMPTY, ["reportSecretHash"]) });
+    await ctx.db.patch(row._id, {
+      state,
+      ...Struct.pick(timedOut ? EMPTY : args, ["exitCode"]),
+      output,
+      endedAt: now,
+      ...Struct.pick(EMPTY, ["reportSecretHash"]),
+    });
     if (!record.provisioning) await ctx.scheduler.runAfter(0, records.removeMachine, cleanupTarget(record));
     return "accepted";
   },
@@ -240,9 +315,16 @@ const sameText = (a: string, b: string): boolean => {
 const CLEANUP_RETRY_DELAYS_MS = [60_000, 120_000, 240_000];
 
 /** What the cleanup reads of an account the organization can use, and of what removing a worker through it came to. */
-const accountsOf = makeFunctionReference<"query", { organization: string }, ReadonlyArray<{ readonly connection: string; readonly account: { readonly id: string } }>>("connection:forOrganization");
-const removeWorker = makeFunctionReference<"action", { connection: string; caller: WorkerRecord["caller"]; id: string },
-  { readonly status: "removed" | "missing" } | { readonly status: "refused"; readonly reason: string }>("workers:remove");
+const accountsOf = makeFunctionReference<
+  "query",
+  { organization: string },
+  ReadonlyArray<{ readonly connection: string; readonly account: { readonly id: string } }>
+>("connection:forOrganization");
+const removeWorker = makeFunctionReference<
+  "action",
+  { connection: string; caller: WorkerRecord["caller"]; id: string },
+  { readonly status: "removed" | "missing" } | { readonly status: "refused"; readonly reason: string }
+>("workers:remove");
 
 /** The report, deadline and retries identify one worker by its random tag. */
 export const removeMachine = internalAction({
@@ -257,23 +339,32 @@ export const removeMachine = internalAction({
     if (Option.isSome(record.maybeConnection)) {
       const connection = record.maybeConnection.value;
       if (!hasEnded(record.state) && Date.now() < record.deadline) return;
-      const outcome = await connector.maintainStoredResource(ctx, {
-        connection, organization: record.organization, resourceType: "worker", id: record.worker,
-      }, ({ token }) => pipe(
-        system.removeStoredWorker({ ctx, token, record }),
-        // Leave time to persist the retry before runSystem interrupts its callback.
-        Effect.timeoutOrElse({
-          duration: "15 seconds",
-          orElse: () => Effect.fail<SystemFailure>({ _tag: "SystemFailure", maybeCode: Option.some("transientRequest"), message: "DigitalOcean cleanup timed out" }),
-        }),
-        Effect.tapError((error) => {
-          const maybeDelay = Arr.get(CLEANUP_RETRY_DELAYS_MS, retry);
-          if (error._tag !== "SystemFailure" || !Option.contains(error.maybeCode, "transientRequest") || Option.isNone(maybeDelay)) return Effect.void;
-          return Effect.promise(async () => {
-            await ctx.scheduler.runAfter(maybeDelay.value, records.removeMachine, { tag, connection, retry: retry + 1 });
-          });
-        }),
-      ));
+      const outcome = await connector.maintainStoredResource(
+        ctx,
+        {
+          connection,
+          organization: record.organization,
+          resourceType: "worker",
+          id: record.worker,
+        },
+        ({ token }) =>
+          pipe(
+            system.removeStoredWorker({ ctx, token, record }),
+            // Leave time to persist the retry before runSystem interrupts its callback.
+            Effect.timeoutOrElse({
+              duration: "15 seconds",
+              orElse: () =>
+                Effect.fail<SystemFailure>({ _tag: "SystemFailure", maybeCode: Option.some("transientRequest"), message: "DigitalOcean cleanup timed out" }),
+            }),
+            Effect.tapError((error) => {
+              const maybeDelay = Arr.get(CLEANUP_RETRY_DELAYS_MS, retry);
+              if (error._tag !== "SystemFailure" || !Option.contains(error.maybeCode, "transientRequest") || Option.isNone(maybeDelay)) return Effect.void;
+              return Effect.promise(async () => {
+                await ctx.scheduler.runAfter(maybeDelay.value, records.removeMachine, { tag, connection, retry: retry + 1 });
+              });
+            }),
+          ),
+      );
       if (outcome.status === "refused") console.warn(`Cleanup pending for ${record.worker} on its original connection: ${outcome.reason}`);
       return;
     }

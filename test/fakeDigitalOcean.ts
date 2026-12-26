@@ -133,27 +133,57 @@ const SIZES = [
   { slug: "s-2vcpu-4gb", vcpus: 2, memory: 4096, price_hourly: 0.03571, regions: ["atl1", "nyc2"], available: true },
   { slug: "s-8vcpu-16gb", vcpus: 8, memory: 16384, price_hourly: 0.14286, regions: ["atl1"], available: true },
 ];
-const VPCS = [{ id: "vpc-atl1", region: "atl1", default: true }, { id: "vpc-nyc2", region: "nyc2", default: true }];
+const VPCS = [
+  { id: "vpc-atl1", region: "atl1", default: true },
+  { id: "vpc-nyc2", region: "nyc2", default: true },
+];
 
 const encodeVpc = Schema.encodeSync(Schema.Struct({ vpc_uuid: Schema.OptionFromNullOr(Schema.String) }));
-const dropletJson = (d: FakeDroplet) => ({ id: d.id, name: d.name, status: d.status, tags: d.tags, region: { slug: d.region }, ...encodeVpc({ vpc_uuid: d.maybeVpcId }) });
+const dropletJson = (d: FakeDroplet) => ({
+  id: d.id,
+  name: d.name,
+  status: d.status,
+  tags: d.tags,
+  region: { slug: d.region },
+  ...encodeVpc({ vpc_uuid: d.maybeVpcId }),
+});
 const shareJson = (s: FakeShare) => ({
-  id: s.id, name: s.name, region: s.region, size_gib: s.sizeGib, status: s.status,
-  ...Option.match(s.maybeHost, { onNone: () => ({}), onSome: (host) => ({ host, mount_path: s.mountPath }) }), vpc_ids: s.vpcIds,
+  id: s.id,
+  name: s.name,
+  region: s.region,
+  size_gib: s.sizeGib,
+  status: s.status,
+  ...Option.match(s.maybeHost, { onNone: () => ({}), onSome: (host) => ({ host, mount_path: s.mountPath }) }),
+  vpc_ids: s.vpcIds,
 });
 /** DigitalOcean answers null, and no empty list, for a firewall that names no droplet. */
 const encodeDroplets = Schema.encodeSync(Schema.Struct({ droplet_ids: Schema.OptionFromNullOr(Schema.Array(Schema.Number)) }));
-const firewallJson = ({ id, name, tags, dropletIds }: FakeFirewall) =>
-  ({ id, name, tags, ...encodeDroplets({ droplet_ids: dropletIds.length === 0 ? Option.none() : Option.some(dropletIds) }) });
+const firewallJson = ({ id, name, tags, dropletIds }: FakeFirewall) => ({
+  id,
+  name,
+  tags,
+  ...encodeDroplets({ droplet_ids: dropletIds.length === 0 ? Option.none() : Option.some(dropletIds) }),
+});
 
 const Rules = Schema.Array(Schema.Record(Schema.String, Schema.Unknown));
-const readDroplet = Schema.decodeUnknownSync(Schema.Struct({
-  name: Schema.String, region: Schema.String, size: Schema.String, image: Schema.String, tags: Schema.Array(Schema.String),
-  user_data: Schema.String, vpc_uuid: Schema.OptionFromOptionalKey(Schema.String),
-}));
+const readDroplet = Schema.decodeUnknownSync(
+  Schema.Struct({
+    name: Schema.String,
+    region: Schema.String,
+    size: Schema.String,
+    image: Schema.String,
+    tags: Schema.Array(Schema.String),
+    user_data: Schema.String,
+    vpc_uuid: Schema.OptionFromOptionalKey(Schema.String),
+  }),
+);
 const readTag = Schema.decodeUnknownSync(Schema.Struct({ name: Schema.String }));
-const readFirewall = Schema.decodeUnknownSync(Schema.Struct({ name: Schema.String, tags: Schema.Array(Schema.String), inbound_rules: Rules, outbound_rules: Rules }));
-const readShare = Schema.decodeUnknownSync(Schema.Struct({ name: Schema.String, region: Schema.String, size_gib: Schema.Number, vpc_ids: Schema.Array(Schema.String) }));
+const readFirewall = Schema.decodeUnknownSync(
+  Schema.Struct({ name: Schema.String, tags: Schema.Array(Schema.String), inbound_rules: Rules, outbound_rules: Rules }),
+);
+const readShare = Schema.decodeUnknownSync(
+  Schema.Struct({ name: Schema.String, region: Schema.String, size_gib: Schema.Number, vpc_ids: Schema.Array(Schema.String) }),
+);
 const readResize = Schema.decodeUnknownSync(Schema.Struct({ params: Schema.Struct({ size_gib: Schema.Number }) }));
 
 const empty = (status: number): Response => HttpServerResponse.toWeb(HttpServerResponse.empty({ status }));
@@ -180,13 +210,24 @@ async function api(request: Request, path: string): Promise<Response> {
   const counted = (name: string, otherwise: number): number => Option.match(queried(url, name), { onNone: () => otherwise, onSome: Number });
   const perPage = counted("per_page", 200);
   const offset = (counted("page", 1) - 1) * perPage;
-  if (call === "GET /v2/account") return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: cloud.reportedTeamId, name: "Acme" } } });
+  if (call === "GET /v2/account")
+    return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: cloud.reportedTeamId, name: "Acme" } } });
   if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES });
   if (call === "GET /v2/vpcs") return Response.json({ vpcs: VPCS });
   if (call === "POST /v2/droplets") {
     const body = readDroplet(await request.json());
     await cloud.beforeDropletCreate();
-    const droplet: FakeDroplet = { id: cloud.nextId++, name: body.name, region: body.region, size: body.size, image: body.image, tags: body.tags, userData: body.user_data, maybeVpcId: body.vpc_uuid, status: "new" };
+    const droplet: FakeDroplet = {
+      id: cloud.nextId++,
+      name: body.name,
+      region: body.region,
+      size: body.size,
+      image: body.image,
+      tags: body.tags,
+      userData: body.user_data,
+      maybeVpcId: body.vpc_uuid,
+      status: "new",
+    };
     team.droplets.push(droplet);
     await cloud.afterDropletCreate();
     return Response.json({ droplet: dropletJson(droplet) }, { status: 202 });
@@ -202,7 +243,10 @@ async function api(request: Request, path: string): Promise<Response> {
   if (Option.isSome(maybeDropletId)) {
     const maybeDroplet = Arr.findFirst(team.droplets, ({ id }) => String(id) === maybeDropletId.value);
     if (Option.isNone(maybeDroplet)) return notFound();
-    if (method === "DELETE") { team.droplets = team.droplets.filter((d) => d !== maybeDroplet.value); return empty(204); }
+    if (method === "DELETE") {
+      team.droplets = team.droplets.filter((d) => d !== maybeDroplet.value);
+      return empty(204);
+    }
     return Response.json({ droplet: dropletJson(maybeDroplet.value) });
   }
   if (call === "POST /v2/tags") {
@@ -223,7 +267,14 @@ async function api(request: Request, path: string): Promise<Response> {
     // Like DigitalOcean (as the connector reads it): a firewall may only name tags that exist.
     const maybeMissing = Arr.findFirst(body.tags, (tag) => !team.tags.includes(tag));
     if (Option.isSome(maybeMissing)) return Response.json({ id: "unprocessable_entity", message: `tag ${maybeMissing.value} not found` }, { status: 422 });
-    const firewall: FakeFirewall = { id: `fw-${cloud.nextId++}`, name: body.name, tags: body.tags, dropletIds: [], inbound: body.inbound_rules, outbound: body.outbound_rules };
+    const firewall: FakeFirewall = {
+      id: `fw-${cloud.nextId++}`,
+      name: body.name,
+      tags: body.tags,
+      dropletIds: [],
+      inbound: body.inbound_rules,
+      outbound: body.outbound_rules,
+    };
     team.firewalls.push(firewall);
     return Response.json({ firewall: { id: firewall.id, name: firewall.name, droplet_ids: [] } }, { status: 202 });
   }
@@ -243,7 +294,16 @@ async function api(request: Request, path: string): Promise<Response> {
     const maybeExisting = Arr.findFirst(team.shares, ({ name }) => name === body.name);
     if (Option.isSome(maybeExisting)) return Response.json({ share: shareJson(maybeExisting.value) }, { status: cloud.existingShareReplyStatus });
     const id = `40000000-0000-4000-8000-${String(cloud.nextId++).padStart(12, "0")}`;
-    const share: FakeShare = { id, name: body.name, region: body.region, sizeGib: body.size_gib, status: "CREATING", maybeHost: Option.some("10.10.0.5"), mountPath: `/team/${body.name}`, vpcIds: body.vpc_ids };
+    const share: FakeShare = {
+      id,
+      name: body.name,
+      region: body.region,
+      sizeGib: body.size_gib,
+      status: "CREATING",
+      maybeHost: Option.some("10.10.0.5"),
+      mountPath: `/team/${body.name}`,
+      vpcIds: body.vpc_ids,
+    };
     team.shares.push(share);
     return Response.json({ share: shareJson(share) }, { status: 201 });
   }
@@ -262,7 +322,10 @@ async function api(request: Request, path: string): Promise<Response> {
   if (Option.isSome(maybeShareId)) {
     const maybeShare = Arr.findFirst(team.shares, (share) => share.id === maybeShareId.value && isInRegion(share));
     if (Option.isNone(maybeShare)) return notFound();
-    if (method === "DELETE") { team.shares = team.shares.filter((s) => s !== maybeShare.value); return empty(204); }
+    if (method === "DELETE") {
+      team.shares = team.shares.filter((s) => s !== maybeShare.value);
+      return empty(204);
+    }
     return Response.json({ share: shareJson(Option.getOrElse(cloud.maybeShareReadback, () => maybeShare.value)) });
   }
   return Response.json({ message: `no fake for ${call}` }, { status: 418 });
@@ -290,16 +353,20 @@ async function oauth(request: Request, path: string): Promise<Response> {
       return Response.json({ ...tokens, refresh_token: cloud.refreshToken });
     }
   }
-  if (path === "/oauth/revoke") { cloud.revoked.push(...form.getAll("token")); return empty(200); }
+  if (path === "/oauth/revoke") {
+    cloud.revoked.push(...form.getAll("token"));
+    return empty(200);
+  }
   return Response.json({ error: "no fake" }, { status: 418 });
 }
 
-export const serveDigitalOcean = () => Bun.serve({
-  hostname: "127.0.0.1",
-  port: 0,
-  fetch(request) {
-    cloud.requests += 1;
-    const path = new URL(request.url).pathname;
-    return path.startsWith("/oauth/") ? oauth(request, path) : api(request, path);
-  },
-});
+export const serveDigitalOcean = () =>
+  Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      cloud.requests += 1;
+      const path = new URL(request.url).pathname;
+      return path.startsWith("/oauth/") ? oauth(request, path) : api(request, path);
+    },
+  });

@@ -3,7 +3,10 @@ import type { Doc, Id } from "./_generated/dataModel";
 import type { QueryCtx } from "./_generated/server";
 
 /** A row of the workers table as this component's code reads it: a column that can be null or missing is an `Option`. */
-export interface WorkerRecord extends Pick<Doc<"workers">, "organization" | "worker" | "tag" | "caller" | "account" | "region" | "deadline" | "state" | "createdAt"> {
+export interface WorkerRecord extends Pick<
+  Doc<"workers">,
+  "organization" | "worker" | "tag" | "caller" | "account" | "region" | "deadline" | "state" | "createdAt"
+> {
   /** The exact connection of a bound launch. None says nothing of which connection started the worker. */
   readonly maybeConnection: Option.Option<string>;
   readonly provisioning: boolean;
@@ -36,5 +39,9 @@ export const workerRecordOf = (row: Doc<"workers">): WorkerRecord => ({
 });
 
 /** The row of a worker's tag, as Convex answers a query with it. */
-export const workerTagged = (ctx: Pick<QueryCtx, "db">, tag: string) => ctx.db.query("workers").withIndex("by_tag", (q) => q.eq("tag", tag)).unique();
+export const workerTagged = (ctx: Pick<QueryCtx, "db">, tag: string) =>
+  ctx.db
+    .query("workers")
+    .withIndex("by_tag", (q) => q.eq("tag", tag))
+    .unique();
 export type FoundWorker = Awaited<ReturnType<typeof workerTagged>>;

@@ -30,7 +30,11 @@ export const report = action({
     const secretHash = await sha256Hex(args.secret);
     const stored: Id<"_storage"> = await ctx.storage.store(new Blob([maybeOutput.value], { type: "text/plain" }));
     const taken = await ctx.runMutation(records.acceptReport, {
-      ...Struct.pick(args, ["exitCode", "timedOut"]), tag: args.worker, secretHash, output: stored, now: Date.now(),
+      ...Struct.pick(args, ["exitCode", "timedOut"]),
+      tag: args.worker,
+      secretHash,
+      output: stored,
+      now: Date.now(),
     });
     if (taken === "refused") await ctx.storage.delete(stored);
     return { status: taken };

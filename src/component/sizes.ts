@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Array as Arr, type Option } from "effect";
 import type { DropletSize } from "./digitalOceanApi/interface";
 
 /** The cheapest size in the region with at least the CPUs and memory a worker asks for. Ties go to the smaller slug. */
@@ -12,5 +12,5 @@ export function cheapestSize(input: {
   const fitting = sizes.filter((size) =>
     size.available && size.regions.includes(region) && size.vcpus >= cpus && size.memoryMib >= memoryGib * 1024);
   const sorted = [...fitting].sort((a, b) => a.priceHourly - b.priceHourly || a.slug.localeCompare(b.slug));
-  return Option.fromNullishOr(sorted[0]);
+  return Arr.head(sorted);
 }

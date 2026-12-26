@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { Option } from "effect";
 import { digitalOceanIdentity } from "../identity";
 import { mutation } from "./_generated/server";
 import { connector } from "./connector";
@@ -27,26 +28,31 @@ export const migrateFilesystems = mutation({
   args: { connection: v.string(), organization: v.string() },
   returns: v.object({ grants: v.number(), resources: v.number() }),
   handler: async (ctx, { connection, organization }) => {
-    const id = ctx.db.normalizeId("connections", connection);
-    const row = id === null ? null : await ctx.db.get(id);
-    if (row === null || row.organization !== organization || row.system !== digitalOceanIdentity.system) {
+    const maybeId = Option.fromNullOr(ctx.db.normalizeId("connections", connection));
+    const maybeRow = Option.isNone(maybeId) ? Option.none() : Option.fromNullOr(await ctx.db.get(maybeId.value));
+    if (Option.isNone(maybeRow) || maybeRow.value.organization !== organization || maybeRow.value.system !== digitalOceanIdentity.system) {
       throw new Error("No DigitalOcean connection belongs to this owner under that ID.");
     }
+    const row = maybeRow.value;
+    /** None for a connection older than 0.10, which selects every type without saying so. */
+    const maybeResources = Option.fromUndefinedOr(row.resources);
 
     const grants = await ctx.db.query("grants")
       .withIndex("by_connection_and_holder", (q) => q.eq("connection", row._id)).collect();
     const legacy = grants.filter((grant) => grant.resourceType === "volume");
-    const selected = row.resources?.filter((ref) => ref.provider === "compute" && ref.resourceType === "volume").length ?? 0;
+    const selecting = (resourceType: string) =>
+      Option.match(maybeResources, { onNone: () => 0, onSome: (resources) => resources.filter((ref) => ref.provider === "compute" && ref.resourceType === resourceType).length });
+    const selected = selecting("volume");
     if (selected === 0 && legacy.length === 0) return { grants: 0, resources: 0 };
 
     // A partially converted selection could enable previously dormant grants. Never merge two sets of rights.
-    if (row.resources?.some((ref) => ref.provider === "compute" && ref.resourceType === "filesystem")
+    if (selecting("filesystem") > 0
         || grants.some((grant) => grant.resourceType === "filesystem")) {
       throw new Error("This connection has both legacy and current filesystem records. Check its grants before migrating.");
     }
-    if (selected > 0) {
+    if (Option.isSome(maybeResources) && selected > 0) {
       await ctx.db.patch(row._id, {
-        resources: row.resources?.map((ref) =>
+        resources: maybeResources.value.map((ref) =>
           ref.provider === "compute" && ref.resourceType === "volume" ? { ...ref, resourceType: "filesystem" } : ref),
       });
     }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { credentialFor } from "../src/component/credential";
+import { Option } from "effect";
+import { blobOfCredential, credentialFor, credentialOfBlob } from "../src/component/credential";
 import { digitalOceanOAuth } from "../src/oauth";
 
 /** `credentialFor` for every combination of the resource types this connector offers, against literal answers. */
@@ -81,6 +82,36 @@ describe("credentialFor", () => {
     { name: "an inherited property's name", requested: [{ provider: "compute", resourceType: "toString" }], message: "the DigitalOcean connector doesn't offer compute toString" },
   ])("throws for $name, which the abstract never passes", ({ requested, message }) => {
     expect(() => credentialFor({ requested })).toThrow(message);
+  });
+});
+
+describe("the text a connection seals", () => {
+  const TOKENS = { accessToken: "access", refreshToken: "refresh", expiresAt: 5, clientId: "client" };
+  const credential = { ...TOKENS, maybeAccount: Option.some("team-uuid"), region: "atl1" };
+
+  test("is read back as it was, and holds the team's id under the name every version reads", () => {
+    const blob = blobOfCredential(credential);
+    expect(blob).toBe('{"accessToken":"access","refreshToken":"refresh","expiresAt":5,"clientId":"client","account":"team-uuid","region":"atl1"}');
+    expect(credentialOfBlob(blob)).toEqual(Option.some(credential));
+  });
+
+  test("leaves the team's id out where it isn't known, as 0.2.0 sealed it", () => {
+    const blob = blobOfCredential({ ...credential, maybeAccount: Option.none() });
+    expect(blob).toBe('{"accessToken":"access","refreshToken":"refresh","expiresAt":5,"clientId":"client","region":"atl1"}');
+    expect(credentialOfBlob(blob)).toEqual(Option.some({ ...credential, maybeAccount: Option.none() }));
+  });
+
+  test("is read in whatever order an earlier version wrote it", () => {
+    expect(credentialOfBlob('{"clientId":"client","account":"team-uuid","region":"atl1","accessToken":"access","refreshToken":"refresh","expiresAt":5}')).toEqual(Option.some(credential));
+  });
+
+  test.each([
+    { name: "no JSON", blob: "access" },
+    { name: "no refresh token", blob: '{"accessToken":"access","expiresAt":5,"clientId":"client","region":"atl1"}' },
+    { name: "an empty token", blob: '{"accessToken":"","refreshToken":"refresh","expiresAt":5,"clientId":"client","region":"atl1"}' },
+    { name: "a team that is JSON's null", blob: '{"accessToken":"access","refreshToken":"refresh","expiresAt":5,"clientId":"client","account":null,"region":"atl1"}' },
+  ])("is no credential with $name", ({ blob }) => {
+    expect(credentialOfBlob(blob)).toEqual(Option.none());
   });
 });
 

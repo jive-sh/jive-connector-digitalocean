@@ -334,13 +334,17 @@ DigitalOcean lists as required by `droplet:create`, and no longer for `firewall:
   on 127.0.0.1 (`test/fakeDigitalOcean.ts`). The boot script, the firewall rules and Docker's flags have tests of their
   own (`test/bootScript.test.ts`). Every cleanup path, the single-use report and the refusal of every flag but the
   allowed ones fail a test when broken: a mutation check broke each in turn: all 13 broken versions failed, as did 6 more that each let one team's connection reach another team's workers.
+- `bun run jive:cicd:audit` type-checks, tests, lints and format-checks the package, with
+  [the settings every Jive package shares](https://github.com/jive-sh/jive-abstract-library#the-shared-lint-and-format-settings).
+  They ban `null` and `undefined`: what may be absent is an `Option`. `src/component/workerRecord.ts` reads a stored worker's
+  empty columns as one, and `src/component/records.ts` writes them.
 - After changing the component's functions, run `bun run codegen`, which regenerates `src/component/_generated`
   against a local Convex backend. Commit the result.
 - A push to `main` publishes the version in package.json to npm.
 
 ## What CI verifies
 
-The GitHub Actions audit runs `bun test`. The component tests use Convex in memory and a fake DigitalOcean API.
+The GitHub Actions audit runs the tests. The component tests use Convex in memory and a fake DigitalOcean API.
 They compare migrated records, retry active workers, and check bound access and provider cleanup after a grant
 moves to another connection on the same team. They also cover removal during creation, interrupted starts,
 stalled cleanup requests, scheduled retries after grant removal and both create APIs refusing a same-name

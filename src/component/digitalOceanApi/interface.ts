@@ -1,15 +1,20 @@
 import { Context, Data, type Effect, type Option } from "effect";
 
 /**
+ * What a failed call says about the next one. `transientRequest`: the same call may work later. `signInExpired`:
+ * DigitalOcean no longer takes the token, HTTP 401 (https://docs.digitalocean.com/reference/api/reference/security/); a
+ * missing permission is 403. `final`: neither.
+ */
+export type RequestFailureKind = "transientRequest" | "signInExpired" | "final";
+
+/**
  * DigitalOcean's API failed or answered something else. `detail` names the status or the shape, never DigitalOcean's
  * reply or the token: a workflow's log may show it.
  */
 export class DigitalOceanRequestFailed extends Data.TaggedError("DigitalOceanRequestFailed")<{
   readonly purpose: string;
   readonly detail: string;
-  readonly code?: "transientRequest";
-  /** DigitalOcean no longer takes the token: HTTP 401 (https://docs.digitalocean.com/reference/api/reference/security/). A missing permission is 403. */
-  readonly signInExpired?: true;
+  readonly kind: RequestFailureKind;
 }> {
   override get message(): string {
     return `DigitalOcean could not ${this.purpose}: ${this.detail}`;
@@ -39,14 +44,14 @@ export interface Droplet {
   readonly status: string;
   readonly tags: ReadonlyArray<string>;
   readonly region: string;
-  readonly vpcId: string | null;
+  readonly maybeVpcId: Option.Option<string>;
 }
 
 /** One rule of a Cloud Firewall, in DigitalOcean's own shape. */
 export interface FirewallRule {
   readonly protocol: "tcp" | "udp" | "icmp";
   /** A port, a range ("8000-9000"), or "0" for every port; none for ICMP. */
-  readonly ports?: string;
+  readonly maybePorts: Option.Option<string>;
   readonly addresses: ReadonlyArray<string>;
 }
 
@@ -57,7 +62,7 @@ export interface Firewall {
   readonly dropletIds: ReadonlyArray<number>;
 }
 
-/** A network file share. `host` and `mountPath` are there once it is active. */
+/** A network file share. Its host and mount path are there once it is active. */
 export interface Share {
   readonly id: string;
   readonly name: string;
@@ -65,8 +70,8 @@ export interface Share {
   readonly sizeGib: number;
   /** `CREATING`, `ACTIVE`, `INACTIVE`, `FAILED` or `DELETED`. */
   readonly status: string;
-  readonly host: string | null;
-  readonly mountPath: string | null;
+  readonly maybeHost: Option.Option<string>;
+  readonly maybeMountPath: Option.Option<string>;
   readonly vpcIds: ReadonlyArray<string>;
 }
 
@@ -84,11 +89,11 @@ export interface IDigitalOceanApi {
     readonly image: string;
     readonly tags: ReadonlyArray<string>;
     readonly userData: string;
-    readonly vpcId: Option.Option<string>;
+    readonly maybeVpcId: Option.Option<string>;
   }): Effect.fn.Return<Droplet, DigitalOceanRequestFailed>;
   getDroplet(input: { readonly token: string; readonly id: number }): Effect.fn.Return<Option.Option<Droplet>, DigitalOceanRequestFailed>;
-  /** Every droplet carrying the tag. */
-  dropletsTagged(input: { readonly token: string; readonly tag: string; readonly allPages?: boolean }): Effect.fn.Return<ReadonlyArray<Droplet>, DigitalOceanRequestFailed>;
+  /** The droplets carrying the tag: every one, or those on the first page. */
+  dropletsTagged(input: { readonly token: string; readonly tag: string; readonly allPages: boolean }): Effect.fn.Return<ReadonlyArray<Droplet>, DigitalOceanRequestFailed>;
   /** Succeeds when the droplet is gone, already gone included. */
   deleteDroplet(input: { readonly token: string; readonly id: number }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   createFirewall(input: {
@@ -106,9 +111,10 @@ export interface IDigitalOceanApi {
   createTag(input: { readonly token: string; readonly name: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   /** Deletes a tag; one already gone counts as done. */
   deleteTag(input: { readonly token: string; readonly name: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
-  createShare(input: { readonly token: string; readonly name: string; readonly region: string; readonly sizeGib: number; readonly vpcIds: ReadonlyArray<string>; readonly fresh?: true }): Effect.fn.Return<Share, DigitalOceanRequestFailed>;
+  /** `fresh`: only an answer that says DigitalOcean made the share now, HTTP 201, succeeds. */
+  createShare(input: { readonly token: string; readonly name: string; readonly region: string; readonly sizeGib: number; readonly vpcIds: ReadonlyArray<string>; readonly fresh: boolean }): Effect.fn.Return<Share, DigitalOceanRequestFailed>;
   getShare(input: { readonly token: string; readonly id: string; readonly region: string }): Effect.fn.Return<Option.Option<Share>, DigitalOceanRequestFailed>;
-  shares(input: { readonly token: string; readonly region: Option.Option<string> }): Effect.fn.Return<ReadonlyArray<Share>, DigitalOceanRequestFailed>;
+  shares(input: { readonly token: string; readonly maybeRegion: Option.Option<string> }): Effect.fn.Return<ReadonlyArray<Share>, DigitalOceanRequestFailed>;
   resizeShare(input: { readonly token: string; readonly id: string; readonly region: string; readonly sizeGib: number }): Effect.fn.Return<void, DigitalOceanRequestFailed>;
   /** Succeeds when the share is gone, already gone included. */
   deleteShare(input: { readonly token: string; readonly id: string; readonly region: string }): Effect.fn.Return<void, DigitalOceanRequestFailed>;

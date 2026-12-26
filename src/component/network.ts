@@ -1,4 +1,5 @@
 import type { Infer } from "convex/values";
+import { Array as Arr, Option, pipe } from "effect";
 import type { network } from "jive-resource-provider-compute";
 import type { FirewallRule } from "./digitalOceanApi/interface";
 
@@ -9,16 +10,26 @@ const EVERYWHERE = ["0.0.0.0/0", "::/0"];
 /** An IPv4 or IPv6 CIDR block, or a single address; nothing a firewall or iptables would read as more. */
 const CIDR = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?:\/(?:3[0-2]|[12]?\d))?|[0-9a-fA-F:]{2,39}(?:\/(?:12[0-8]|1[01]\d|\d?\d))?)$/;
 
-/** Why the policy can't be applied, or null when it can. */
-export function refusalOfPolicy(policy: NetworkPolicy): string | null {
-  if (policy.kind !== "addresses") return null;
-  if (policy.addresses.length === 0) return "a network of addresses names none; use kind none for no network";
-  const bad = policy.addresses.find((address) => !CIDR.test(address));
-  if (bad !== undefined) return `"${bad}" is no IP address or CIDR block`;
-  const badPort = (policy.ports ?? []).find((port) => !Number.isInteger(port) || port < 1 || port > 65535);
-  if (badPort !== undefined) return `${badPort} is no port`;
-  return null;
+/** The ports a policy names; none of them means every port. */
+const portsOf = (policy: Extract<NetworkPolicy, { readonly kind: "addresses" }>): ReadonlyArray<number> =>
+  Option.getOrElse(Option.fromUndefinedOr(policy.ports), () => []);
+
+/** Why the policy can't be applied, or none when it can. */
+export function refusalOfPolicy(policy: NetworkPolicy): Option.Option<string> {
+  if (policy.kind !== "addresses") return Option.none();
+  if (policy.addresses.length === 0) return Option.some("a network of addresses names none; use kind none for no network");
+  return pipe(
+    Arr.findFirst(policy.addresses, (address) => !CIDR.test(address)),
+    Option.map((address) => `"${address}" is no IP address or CIDR block`),
+    Option.orElse(() => pipe(
+      Arr.findFirst(portsOf(policy), (port) => !Number.isInteger(port) || port < 1 || port > 65535),
+      Option.map((port) => `${port} is no port`),
+    )),
+  );
 }
+
+const allowing = (input: { readonly protocol: "tcp" | "udp"; readonly ports: string; readonly addresses: ReadonlyArray<string> }): FirewallRule =>
+  ({ protocol: input.protocol, maybePorts: Option.some(input.ports), addresses: input.addresses });
 
 /**
  * The droplet's Cloud Firewall. Nothing comes in. Out go the host's own needs (HTTPS to pull the image and report the
@@ -28,24 +39,22 @@ export function refusalOfPolicy(policy: NetworkPolicy): string | null {
 export function firewallRules(input: { readonly policy: NetworkPolicy; readonly filesystemHosts: ReadonlyArray<string> }): { readonly inbound: ReadonlyArray<FirewallRule>; readonly outbound: ReadonlyArray<FirewallRule> } {
   const { policy, filesystemHosts } = input;
   const host: Array<FirewallRule> = [
-    { protocol: "tcp", ports: "443", addresses: EVERYWHERE },
-    { protocol: "udp", ports: "53", addresses: EVERYWHERE },
-    { protocol: "tcp", ports: "53", addresses: EVERYWHERE },
+    allowing({ protocol: "tcp", ports: "443", addresses: EVERYWHERE }),
+    allowing({ protocol: "udp", ports: "53", addresses: EVERYWHERE }),
+    allowing({ protocol: "tcp", ports: "53", addresses: EVERYWHERE }),
   ];
-  const filesystems: Array<FirewallRule> = filesystemHosts.length === 0 ? [] : [{ protocol: "tcp", ports: "2049", addresses: filesystemHosts.map((address) => `${address}/32`) }];
+  const filesystems: Array<FirewallRule> = filesystemHosts.length === 0 ? [] : [allowing({ protocol: "tcp", ports: "2049", addresses: filesystemHosts.map((address) => `${address}/32`) })];
   const container: Array<FirewallRule> = policy.kind === "internet"
     ? [
-      { protocol: "tcp", ports: "0", addresses: EVERYWHERE },
-      { protocol: "udp", ports: "0", addresses: EVERYWHERE },
-      { protocol: "icmp", addresses: EVERYWHERE },
+      allowing({ protocol: "tcp", ports: "0", addresses: EVERYWHERE }),
+      allowing({ protocol: "udp", ports: "0", addresses: EVERYWHERE }),
+      { protocol: "icmp", maybePorts: Option.none(), addresses: EVERYWHERE },
     ]
     : policy.kind === "addresses"
-      ? (policy.ports === undefined || policy.ports.length === 0
-        ? [{ protocol: "tcp" as const, ports: "0", addresses: policy.addresses }, { protocol: "udp" as const, ports: "0", addresses: policy.addresses }]
-        : policy.ports.flatMap((port) => [
-          { protocol: "tcp" as const, ports: String(port), addresses: policy.addresses },
-          { protocol: "udp" as const, ports: String(port), addresses: policy.addresses },
-        ]))
+      ? (portsOf(policy).length === 0 ? [0] : portsOf(policy)).flatMap((port) => [
+        allowing({ protocol: "tcp", ports: String(port), addresses: policy.addresses }),
+        allowing({ protocol: "udp", ports: String(port), addresses: policy.addresses }),
+      ])
       : [];
   return { inbound: [], outbound: [...host, ...filesystems, ...container] };
 }
@@ -62,9 +71,9 @@ export function dockerNetwork(policy: NetworkPolicy): { readonly setup: Readonly
   if (policy.kind === "none") return { setup: [], runArguments: ["--network", "none"] };
   if (policy.kind === "internet") return { setup: [], runArguments: [] };
   const accepts = policy.addresses.flatMap((address) =>
-    policy.ports === undefined || policy.ports.length === 0
+    portsOf(policy).length === 0
       ? [`iptables -I DOCKER-USER -i ${TASK_BRIDGE} -d ${address} -j ACCEPT`]
-      : policy.ports.flatMap((port) => [
+      : portsOf(policy).flatMap((port) => [
         `iptables -I DOCKER-USER -i ${TASK_BRIDGE} -d ${address} -p tcp --dport ${port} -j ACCEPT`,
         `iptables -I DOCKER-USER -i ${TASK_BRIDGE} -d ${address} -p udp --dport ${port} -j ACCEPT`,
       ]));

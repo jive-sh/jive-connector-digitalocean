@@ -1,4 +1,6 @@
 /** DigitalOcean's API and OAuth endpoints as these tests serve them, on this machine only: nothing here reaches DigitalOcean. */
+import { Array as Arr, Option, Schema, pipe } from "effect";
+import { HttpServerResponse } from "effect/http";
 import { digitalOceanOAuth } from "../src/oauth";
 
 export const ACCESS_TOKEN = "do-access-token-test";
@@ -23,18 +25,19 @@ export interface FakeDroplet {
   region: string;
   size: string;
   image: string;
-  tags: Array<string>;
+  tags: ReadonlyArray<string>;
   userData: string;
-  vpcId: string | null;
+  maybeVpcId: Option.Option<string>;
   status: string;
 }
 export interface FakeFirewall {
   id: string;
   name: string;
-  dropletIds: number[];
-  tags: Array<string>;
-  inbound: Array<any>;
-  outbound: Array<any>;
+  dropletIds: ReadonlyArray<number>;
+  tags: ReadonlyArray<string>;
+  /** The rules as they were asked for. */
+  inbound: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  outbound: ReadonlyArray<Readonly<Record<string, unknown>>>;
 }
 export interface FakeShare {
   id: string;
@@ -42,63 +45,86 @@ export interface FakeShare {
   region: string;
   sizeGib: number;
   status: string;
-  host: string;
+  /** Where the share is, once it is active. */
+  maybeHost: Option.Option<string>;
   mountPath: string;
-  vpcIds: Array<string>;
+  vpcIds: ReadonlyArray<string>;
 }
 
-export const cloud = {
-  droplets: [] as Array<FakeDroplet>,
-  firewalls: [] as Array<FakeFirewall>,
-  tags: [] as Array<string>,
+interface Team {
+  droplets: Array<FakeDroplet>;
+  firewalls: Array<FakeFirewall>;
+  shares: Array<FakeShare>;
+  tags: Array<string>;
+}
+/** Called before or after the call it names, so a test can hold that call open. */
+type Pause = () => Promise<void>;
+export const NO_PAUSE: Pause = async () => {};
+
+interface Cloud extends Team {
   /** The one refresh token DigitalOcean would take now. */
-  refreshToken: REFRESH_TOKEN,
-  consentScopes: digitalOceanOAuth.scopes.join(" ") as string | undefined,
-  shares: [] as Array<FakeShare>,
-  revoked: [] as Array<string>,
+  refreshToken: string;
+  /** The scopes a token answer names; none for an answer that names none. */
+  maybeConsentScopes: Option.Option<string>;
+  revoked: Array<string>;
   /** Part of a "METHOD path" whose calls are answered with an error. */
-  failing: undefined as string | undefined,
+  maybeFailing: Option.Option<string>;
   /** What every call made with the sign-in's token is answered with, however good the token. */
-  everyCall: undefined as (() => Response) | undefined,
+  maybeEveryCall: Option.Option<() => Response>;
   /** What the token endpoint answers a renewal with, instead of tokens. */
-  renewalAnswer: undefined as (() => Response) | undefined,
+  maybeRenewalAnswer: Option.Option<() => Response>;
   /** Appended to the failing call's message, to check it is cut from what the connector repeats. */
-  failingSecret: undefined as string | undefined,
+  failingSecret: string;
   /** Every call that would change something, as "METHOD path". */
-  writes: [] as Array<string>,
+  writes: Array<string>;
+  requests: number;
+  reportedTeamId: string;
+  apiCredentials: Set<"direct" | "shared" | "other-team">;
+  /** The tag each listing of droplets asked for. */
+  dropletQueries: Array<string>;
+  beforeDropletList: Pause;
+  beforeTagCreate: Pause;
+  beforeDropletCreate: Pause;
+  afterDropletCreate: Pause;
+  beforeShareCreate: () => void;
+  existingShareReplyStatus: number;
+  /** What reading any share answers, in place of the share. */
+  maybeShareReadback: Option.Option<FakeShare>;
+  nextId: number;
+}
+
+const emptyTeam = (): Team => ({ droplets: [], firewalls: [], shares: [], tags: [] });
+const emptyCloud = (): Cloud => ({
+  ...emptyTeam(),
+  refreshToken: REFRESH_TOKEN,
+  maybeConsentScopes: Option.some(digitalOceanOAuth.scopes.join(" ")),
+  revoked: [],
+  maybeFailing: Option.none(),
+  maybeEveryCall: Option.none(),
+  maybeRenewalAnswer: Option.none(),
+  failingSecret: "",
+  writes: [],
   requests: 0,
   reportedTeamId: "team-uuid",
-  apiCredentials: new Set<"direct" | "shared" | "other-team">(),
-  dropletQueries: [] as Array<string | null>,
-  beforeDropletList: undefined as (() => Promise<void>) | undefined,
-  beforeTagCreate: undefined as (() => Promise<void>) | undefined,
-  beforeDropletCreate: undefined as (() => Promise<void>) | undefined,
-  afterDropletCreate: undefined as (() => Promise<void>) | undefined,
-  beforeShareCreate: undefined as (() => void) | undefined,
+  apiCredentials: new Set(),
+  dropletQueries: [],
+  beforeDropletList: NO_PAUSE,
+  beforeTagCreate: NO_PAUSE,
+  beforeDropletCreate: NO_PAUSE,
+  afterDropletCreate: NO_PAUSE,
+  beforeShareCreate: () => {},
   existingShareReplyStatus: 409,
-  shareReadback: undefined as FakeShare | undefined,
+  maybeShareReadback: Option.none(),
   nextId: 1000,
-};
+});
 
+export const cloud: Cloud = emptyCloud();
 /** The second team's own droplets, firewalls and shares, which the first team's token never sees. */
-export const otherTeamCloud = { droplets: [] as Array<FakeDroplet>, firewalls: [] as Array<FakeFirewall>, shares: [] as Array<FakeShare>, tags: [] as Array<string> };
+export const otherTeamCloud: Team = emptyTeam();
 
 export function resetCloud(): void {
-  cloud.requests = 0;
-  cloud.reportedTeamId = "team-uuid";
-  cloud.apiCredentials.clear();
-  cloud.dropletQueries = [];
-  cloud.beforeDropletList = undefined;
-  cloud.beforeTagCreate = undefined;
-  cloud.beforeDropletCreate = undefined;
-  cloud.afterDropletCreate = undefined;
-  cloud.beforeShareCreate = undefined;
-  cloud.existingShareReplyStatus = 409;
-  cloud.shareReadback = undefined;
-  cloud.everyCall = undefined;
-  cloud.renewalAnswer = undefined;
-  Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
-  Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, consentScopes: digitalOceanOAuth.scopes.join(" "), shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
+  Object.assign(otherTeamCloud, emptyTeam());
+  Object.assign(cloud, emptyCloud());
 }
 
 const SIZES = [
@@ -109,136 +135,162 @@ const SIZES = [
 ];
 const VPCS = [{ id: "vpc-atl1", region: "atl1", default: true }, { id: "vpc-nyc2", region: "nyc2", default: true }];
 
-const dropletJson = (d: FakeDroplet) => ({ id: d.id, name: d.name, status: d.status, tags: d.tags, region: { slug: d.region }, vpc_uuid: d.vpcId });
-const shareJson = (s: FakeShare) => ({ id: s.id, name: s.name, region: s.region, size_gib: s.sizeGib, status: s.status, host: s.host, mount_path: s.mountPath, vpc_ids: s.vpcIds });
+const encodeVpc = Schema.encodeSync(Schema.Struct({ vpc_uuid: Schema.OptionFromNullOr(Schema.String) }));
+const dropletJson = (d: FakeDroplet) => ({ id: d.id, name: d.name, status: d.status, tags: d.tags, region: { slug: d.region }, ...encodeVpc({ vpc_uuid: d.maybeVpcId }) });
+const shareJson = (s: FakeShare) => ({
+  id: s.id, name: s.name, region: s.region, size_gib: s.sizeGib, status: s.status,
+  ...Option.match(s.maybeHost, { onNone: () => ({}), onSome: (host) => ({ host, mount_path: s.mountPath }) }), vpc_ids: s.vpcIds,
+});
+/** DigitalOcean answers null, and no empty list, for a firewall that names no droplet. */
+const encodeDroplets = Schema.encodeSync(Schema.Struct({ droplet_ids: Schema.OptionFromNullOr(Schema.Array(Schema.Number)) }));
+const firewallJson = ({ id, name, tags, dropletIds }: FakeFirewall) =>
+  ({ id, name, tags, ...encodeDroplets({ droplet_ids: dropletIds.length === 0 ? Option.none() : Option.some(dropletIds) }) });
+
+const Rules = Schema.Array(Schema.Record(Schema.String, Schema.Unknown));
+const readDroplet = Schema.decodeUnknownSync(Schema.Struct({
+  name: Schema.String, region: Schema.String, size: Schema.String, image: Schema.String, tags: Schema.Array(Schema.String),
+  user_data: Schema.String, vpc_uuid: Schema.OptionFromOptionalKey(Schema.String),
+}));
+const readTag = Schema.decodeUnknownSync(Schema.Struct({ name: Schema.String }));
+const readFirewall = Schema.decodeUnknownSync(Schema.Struct({ name: Schema.String, tags: Schema.Array(Schema.String), inbound_rules: Rules, outbound_rules: Rules }));
+const readShare = Schema.decodeUnknownSync(Schema.Struct({ name: Schema.String, region: Schema.String, size_gib: Schema.Number, vpc_ids: Schema.Array(Schema.String) }));
+const readResize = Schema.decodeUnknownSync(Schema.Struct({ params: Schema.Struct({ size_gib: Schema.Number }) }));
+
+const empty = (status: number): Response => HttpServerResponse.toWeb(HttpServerResponse.empty({ status }));
+const notFound = (): Response => Response.json({ message: "not found" }, { status: 404 });
+const queried = (url: URL, name: string): Option.Option<string> => Option.fromNullOr(url.searchParams.get(name));
+const isFailing = (call: string): boolean => Option.exists(cloud.maybeFailing, (failing) => call.includes(failing));
+/** What the path has where `pattern` has its one group. */
+const partOf = (path: string, pattern: RegExp): Option.Option<string> => pipe(Option.fromNullOr(pattern.exec(path)), Option.flatMap(Arr.get(1)));
 
 async function api(request: Request, path: string): Promise<Response> {
-  if (cloud.everyCall !== undefined) return cloud.everyCall();
-  const authorization = request.headers.get("authorization");
-  const otherTeam = authorization === `Bearer ${OTHER_ACCESS_TOKEN}`;
-  const shared = authorization === `Bearer ${SHARED_ACCESS_TOKEN}`;
-  if (authorization !== `Bearer ${ACCESS_TOKEN}` && !otherTeam && !shared) return Response.json({ message: LEAK }, { status: 401 });
+  if (Option.isSome(cloud.maybeEveryCall)) return cloud.maybeEveryCall.value();
+  const maybeAuthorization = Option.fromNullOr(request.headers.get("authorization"));
+  const otherTeam = Option.contains(maybeAuthorization, `Bearer ${OTHER_ACCESS_TOKEN}`);
+  const shared = Option.contains(maybeAuthorization, `Bearer ${SHARED_ACCESS_TOKEN}`);
+  if (!Option.contains(maybeAuthorization, `Bearer ${ACCESS_TOKEN}`) && !otherTeam && !shared) return Response.json({ message: LEAK }, { status: 401 });
   cloud.apiCredentials.add(shared ? "shared" : otherTeam ? "other-team" : "direct");
   // Every call that would change something is recorded in `cloud.writes`, whichever team made it.
   const team = otherTeam ? otherTeamCloud : cloud;
   const method = request.method;
   const call = `${method} ${path}`;
   if (method !== "GET") cloud.writes.push(call);
-  if (cloud.failing !== undefined && call.includes(cloud.failing)) return Response.json({ message: `${LEAK}${cloud.failingSecret ?? ""}` }, { status: 500 });
+  if (isFailing(call)) return Response.json({ message: `${LEAK}${cloud.failingSecret}` }, { status: 500 });
   const url = new URL(request.url);
-  const perPage = Number(url.searchParams.get("per_page") ?? "200");
-  const offset = (Number(url.searchParams.get("page") ?? "1") - 1) * perPage;
+  const counted = (name: string, otherwise: number): number => Option.match(queried(url, name), { onNone: () => otherwise, onSome: Number });
+  const perPage = counted("per_page", 200);
+  const offset = (counted("page", 1) - 1) * perPage;
   if (call === "GET /v2/account") return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: cloud.reportedTeamId, name: "Acme" } } });
   if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES });
   if (call === "GET /v2/vpcs") return Response.json({ vpcs: VPCS });
   if (call === "POST /v2/droplets") {
-    const body: any = await request.json();
-    await cloud.beforeDropletCreate?.();
-    const droplet: FakeDroplet = { id: cloud.nextId++, name: body.name, region: body.region, size: body.size, image: body.image, tags: body.tags, userData: body.user_data, vpcId: body.vpc_uuid ?? null, status: "new" };
+    const body = readDroplet(await request.json());
+    await cloud.beforeDropletCreate();
+    const droplet: FakeDroplet = { id: cloud.nextId++, name: body.name, region: body.region, size: body.size, image: body.image, tags: body.tags, userData: body.user_data, maybeVpcId: body.vpc_uuid, status: "new" };
     team.droplets.push(droplet);
-    await cloud.afterDropletCreate?.();
+    await cloud.afterDropletCreate();
     return Response.json({ droplet: dropletJson(droplet) }, { status: 202 });
   }
   if (call === "GET /v2/droplets") {
-    const tag = url.searchParams.get("tag_name");
-    cloud.dropletQueries.push(tag);
-    await cloud.beforeDropletList?.();
-    const matching = team.droplets.filter(({ tags }) => tag === null || tags.includes(tag));
+    const maybeTag = queried(url, "tag_name");
+    if (Option.isSome(maybeTag)) cloud.dropletQueries.push(maybeTag.value);
+    await cloud.beforeDropletList();
+    const matching = team.droplets.filter(({ tags }) => !Option.exists(maybeTag, (tag) => !tags.includes(tag)));
     return Response.json({ droplets: matching.slice(offset, offset + perPage).map(dropletJson) });
   }
-  const droplet = path.match(/^\/v2\/droplets\/(\d+)$/);
-  if (droplet !== null) {
-    const found = team.droplets.find(({ id }) => String(id) === droplet[1]);
-    if (found === undefined) return Response.json({ message: "not found" }, { status: 404 });
-    if (method === "DELETE") { team.droplets = team.droplets.filter((d) => d !== found); return new Response(null, { status: 204 }); }
-    return Response.json({ droplet: dropletJson(found) });
+  const maybeDropletId = partOf(path, /^\/v2\/droplets\/(\d+)$/);
+  if (Option.isSome(maybeDropletId)) {
+    const maybeDroplet = Arr.findFirst(team.droplets, ({ id }) => String(id) === maybeDropletId.value);
+    if (Option.isNone(maybeDroplet)) return notFound();
+    if (method === "DELETE") { team.droplets = team.droplets.filter((d) => d !== maybeDroplet.value); return empty(204); }
+    return Response.json({ droplet: dropletJson(maybeDroplet.value) });
   }
   if (call === "POST /v2/tags") {
-    const body: any = await request.json();
-    await cloud.beforeTagCreate?.();
-    team.tags.push(body.name);
-    return Response.json({ tag: { name: body.name } }, { status: 201 });
+    const { name } = readTag(await request.json());
+    await cloud.beforeTagCreate();
+    team.tags.push(name);
+    return Response.json({ tag: { name } }, { status: 201 });
   }
-  const tagPath = path.match(/^\/v2\/tags\/([^/]+)$/);
-  if (tagPath !== null && method === "DELETE") {
-    const name = decodeURIComponent(tagPath[1]!);
-    if (!team.tags.includes(name)) return Response.json({ message: "not found" }, { status: 404 });
+  const maybeTagName = partOf(path, /^\/v2\/tags\/([^/]+)$/);
+  if (Option.isSome(maybeTagName) && method === "DELETE") {
+    const name = decodeURIComponent(maybeTagName.value);
+    if (!team.tags.includes(name)) return notFound();
     team.tags = team.tags.filter((tag) => tag !== name);
-    return new Response(null, { status: 204 });
+    return empty(204);
   }
   if (call === "POST /v2/firewalls") {
-    const body: any = await request.json();
+    const body = readFirewall(await request.json());
     // Like DigitalOcean (as the connector reads it): a firewall may only name tags that exist.
-    const missing = (body.tags ?? []).find((tag: string) => !team.tags.includes(tag));
-    if (missing !== undefined) return Response.json({ id: "unprocessable_entity", message: `tag ${missing} not found` }, { status: 422 });
-    const firewall: FakeFirewall = { id: `fw-${cloud.nextId++}`, name: body.name, tags: body.tags ?? [], dropletIds: [], inbound: body.inbound_rules, outbound: body.outbound_rules };
+    const maybeMissing = Arr.findFirst(body.tags, (tag) => !team.tags.includes(tag));
+    if (Option.isSome(maybeMissing)) return Response.json({ id: "unprocessable_entity", message: `tag ${maybeMissing.value} not found` }, { status: 422 });
+    const firewall: FakeFirewall = { id: `fw-${cloud.nextId++}`, name: body.name, tags: body.tags, dropletIds: [], inbound: body.inbound_rules, outbound: body.outbound_rules };
     team.firewalls.push(firewall);
     return Response.json({ firewall: { id: firewall.id, name: firewall.name, droplet_ids: [] } }, { status: 202 });
   }
   if (call === "GET /v2/firewalls") {
     const page = team.firewalls.slice(offset, offset + perPage);
-    return Response.json({ firewalls: page.map(({ id, name, tags, dropletIds }) => ({ id, name, tags, droplet_ids: dropletIds })) });
+    return Response.json({ firewalls: page.map(firewallJson) });
   }
-  const firewall = path.match(/^\/v2\/firewalls\/([^/]+)$/);
-  if (firewall !== null && method === "DELETE") {
+  const maybeFirewallId = partOf(path, /^\/v2\/firewalls\/([^/]+)$/);
+  if (Option.isSome(maybeFirewallId) && method === "DELETE") {
     const before = team.firewalls.length;
-    team.firewalls = team.firewalls.filter(({ id }) => id !== firewall[1]);
-    return new Response(null, { status: before === team.firewalls.length ? 404 : 204 });
+    team.firewalls = team.firewalls.filter(({ id }) => id !== maybeFirewallId.value);
+    return empty(before === team.firewalls.length ? 404 : 204);
   }
   if (call === "POST /v2/nfs") {
-    const body: any = await request.json();
-    cloud.beforeShareCreate?.();
-    const existing = team.shares.find(({ name }) => name === body.name);
-    if (existing !== undefined) return Response.json({ share: shareJson(existing) }, { status: cloud.existingShareReplyStatus });
+    const body = readShare(await request.json());
+    cloud.beforeShareCreate();
+    const maybeExisting = Arr.findFirst(team.shares, ({ name }) => name === body.name);
+    if (Option.isSome(maybeExisting)) return Response.json({ share: shareJson(maybeExisting.value) }, { status: cloud.existingShareReplyStatus });
     const id = `40000000-0000-4000-8000-${String(cloud.nextId++).padStart(12, "0")}`;
-    const share: FakeShare = { id, name: body.name, region: body.region, sizeGib: body.size_gib, status: "CREATING", host: "10.10.0.5", mountPath: `/team/${body.name}`, vpcIds: body.vpc_ids };
+    const share: FakeShare = { id, name: body.name, region: body.region, sizeGib: body.size_gib, status: "CREATING", maybeHost: Option.some("10.10.0.5"), mountPath: `/team/${body.name}`, vpcIds: body.vpc_ids };
     team.shares.push(share);
     return Response.json({ share: shareJson(share) }, { status: 201 });
   }
-  if (call === "GET /v2/nfs") {
-    const region = url.searchParams.get("region");
-    return Response.json({ shares: team.shares.filter((s) => region === null || s.region === region).map(shareJson) });
-  }
-  const resize = path.match(/^\/v2\/nfs\/([^/]+)\/actions$/);
-  if (resize !== null && method === "POST") {
-    const body: any = await request.json();
-    const share = team.shares.find(({ id }) => id === resize[1]);
-    if (share === undefined) return Response.json({ message: "not found" }, { status: 404 });
-    share.sizeGib = body.params.size_gib;
+  const maybeRegion = queried(url, "region");
+  const isInRegion = (share: FakeShare): boolean => !Option.exists(maybeRegion, (region) => share.region !== region);
+  if (call === "GET /v2/nfs") return Response.json({ shares: team.shares.filter(isInRegion).map(shareJson) });
+  const maybeResized = partOf(path, /^\/v2\/nfs\/([^/]+)\/actions$/);
+  if (Option.isSome(maybeResized) && method === "POST") {
+    const { params } = readResize(await request.json());
+    const maybeShare = Arr.findFirst(team.shares, ({ id }) => id === maybeResized.value);
+    if (Option.isNone(maybeShare)) return notFound();
+    maybeShare.value.sizeGib = params.size_gib;
     return Response.json({ action: { status: "IN_PROGRESS" } }, { status: 201 });
   }
-  const share = path.match(/^\/v2\/nfs\/([^/]+)$/);
-  if (share !== null) {
-    const region = url.searchParams.get("region");
-    const found = team.shares.find((candidate) => candidate.id === share[1] && (region === null || candidate.region === region));
-    if (found === undefined) return Response.json({ message: "not found" }, { status: 404 });
-    if (method === "DELETE") { team.shares = team.shares.filter((s) => s !== found); return new Response(null, { status: 204 }); }
-    return Response.json({ share: shareJson(cloud.shareReadback ?? found) });
+  const maybeShareId = partOf(path, /^\/v2\/nfs\/([^/]+)$/);
+  if (Option.isSome(maybeShareId)) {
+    const maybeShare = Arr.findFirst(team.shares, (share) => share.id === maybeShareId.value && isInRegion(share));
+    if (Option.isNone(maybeShare)) return notFound();
+    if (method === "DELETE") { team.shares = team.shares.filter((s) => s !== maybeShare.value); return empty(204); }
+    return Response.json({ share: shareJson(Option.getOrElse(cloud.maybeShareReadback, () => maybeShare.value)) });
   }
   return Response.json({ message: `no fake for ${call}` }, { status: 418 });
 }
 
 async function oauth(request: Request, path: string): Promise<Response> {
-  if (cloud.failing !== undefined && `${request.method} ${path}`.includes(cloud.failing)) return Response.json({ error: LEAK }, { status: 500 });
+  if (isFailing(`${request.method} ${path}`)) return Response.json({ error: LEAK }, { status: 500 });
   const form = new URLSearchParams(await request.text());
+  const has = (name: string, value: string): boolean => form.getAll(name).includes(value);
   if (path === "/oauth/token") {
-    const tokens = { access_token: ACCESS_TOKEN, refresh_token: REFRESH_TOKEN, expires_in: 3600, token_type: "bearer", scope: cloud.consentScopes };
-    if (form.get("grant_type") === "authorization_code") {
-      const ok = form.get("client_id") === CLIENT_ID && form.get("redirect_uri") === REDIRECT_URI && form.get("code_verifier") === VERIFIER;
-      if (ok && form.get("code") === CODE) return Response.json(tokens);
-      if (ok && form.get("code") === SHARED_CODE) return Response.json({ ...tokens, access_token: SHARED_ACCESS_TOKEN, refresh_token: "do-refresh-token-shared" });
-      if (ok && form.get("code") === OTHER_CODE) return Response.json({ ...tokens, access_token: OTHER_ACCESS_TOKEN, refresh_token: "do-refresh-token-other-team" });
+    const scope = Option.match(cloud.maybeConsentScopes, { onNone: () => ({}), onSome: (scopes) => ({ scope: scopes }) });
+    const tokens = { access_token: ACCESS_TOKEN, refresh_token: REFRESH_TOKEN, expires_in: 3600, token_type: "bearer", ...scope };
+    if (has("grant_type", "authorization_code")) {
+      const ok = has("client_id", CLIENT_ID) && has("redirect_uri", REDIRECT_URI) && has("code_verifier", VERIFIER);
+      if (ok && has("code", CODE)) return Response.json(tokens);
+      if (ok && has("code", SHARED_CODE)) return Response.json({ ...tokens, access_token: SHARED_ACCESS_TOKEN, refresh_token: "do-refresh-token-shared" });
+      if (ok && has("code", OTHER_CODE)) return Response.json({ ...tokens, access_token: OTHER_ACCESS_TOKEN, refresh_token: "do-refresh-token-other-team" });
       return Response.json({ error: "invalid_grant", error_description: LEAK }, { status: 400 });
     }
-    if (form.get("grant_type") === "refresh_token") {
-      if (cloud.renewalAnswer !== undefined) return cloud.renewalAnswer();
+    if (has("grant_type", "refresh_token")) {
+      if (Option.isSome(cloud.maybeRenewalAnswer)) return cloud.maybeRenewalAnswer.value();
       // DigitalOcean takes a refresh token once: each refresh answers a new one, and only the newest works.
-      if (form.get("refresh_token") !== cloud.refreshToken) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      if (!has("refresh_token", cloud.refreshToken)) return Response.json({ error: "invalid_grant" }, { status: 400 });
       cloud.refreshToken = `${REFRESH_TOKEN}-${cloud.nextId++}`;
       return Response.json({ ...tokens, refresh_token: cloud.refreshToken });
     }
   }
-  if (path === "/oauth/revoke") { cloud.revoked.push(form.get("token") ?? ""); return new Response(null, { status: 200 }); }
+  if (path === "/oauth/revoke") { cloud.revoked.push(...form.getAll("token")); return empty(200); }
   return Response.json({ error: "no fake" }, { status: 418 });
 }
 

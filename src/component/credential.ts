@@ -1,4 +1,4 @@
-import { Option, Schema } from "effect";
+import { Array as Arr, Option, Schema, Struct, pipe } from "effect";
 import type { compute } from "jive-resource-provider-compute";
 import { NFS_REGIONS } from "../regions";
 
@@ -29,15 +29,15 @@ export interface DigitalOceanCredential {
  * A credential as it is sealed. One sealed by 0.2.0 has no team id; `teamOf` (system.ts) learns it from DigitalOcean with
  * the credential's own token, and the next refresh seals it in.
  */
-export type SealedCredential = Omit<DigitalOceanCredential, "account"> & { readonly account?: string };
+export type SealedCredential = Omit<DigitalOceanCredential, "account"> & { readonly maybeAccount: Option.Option<string> };
 
 const Consent = Schema.Struct({
   code: Schema.NonEmptyString, verifier: Schema.NonEmptyString, redirectUri: Schema.NonEmptyString,
   inputs: Schema.Struct({ region: Schema.Literals(NFS_REGIONS) }),
 });
 const Stored = Schema.Struct({
-  accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, account: Schema.optionalKey(Schema.NonEmptyString), region: Schema.NonEmptyString,
-});
+  accessToken: Schema.NonEmptyString, refreshToken: Schema.NonEmptyString, expiresAt: Schema.Number, clientId: Schema.NonEmptyString, maybeAccount: Schema.OptionFromOptionalKey(Schema.NonEmptyString), region: Schema.NonEmptyString,
+}).pipe(Schema.encodeKeys({ maybeAccount: "account" }));
 
 const decodeConsent = Schema.decodeUnknownOption(Schema.fromJsonString(Consent));
 const decodeStored = Schema.decodeUnknownOption(Schema.fromJsonString(Stored));
@@ -45,7 +45,9 @@ const decodeStored = Schema.decodeUnknownOption(Schema.fromJsonString(Stored));
 /** The consent a blob holds, or none. It says nothing more: a schema's error would quote the blob. */
 export const consentOfBlob = (blob: string): Option.Option<ConsentBlob> => decodeConsent(blob);
 export const credentialOfBlob = (blob: string): Option.Option<SealedCredential> => decodeStored(blob);
-export const blobOfCredential = (credential: SealedCredential): string => JSON.stringify(credential);
+/** The text a connection seals, which `credentialOfBlob` reads back. */
+export const blobOfCredential = ({ accessToken, refreshToken, expiresAt, clientId, maybeAccount, region }: SealedCredential): string =>
+  JSON.stringify({ accessToken, refreshToken, expiresAt, clientId, ...Option.match(maybeAccount, { onNone: () => ({}), onSome: (account) => ({ account }) }), region });
 
 /** One resource type of one provider a person checks on the connector's page. */
 export interface RequestedResource {
@@ -74,12 +76,12 @@ const SCOPE_RESOURCES = {
   vpc: "VPC networks",
 } as const;
 type ScopeResource = keyof typeof SCOPE_RESOURCES;
-const RESOURCE_ORDER = Object.keys(SCOPE_RESOURCES) as ReadonlyArray<ScopeResource>;
+const RESOURCE_ORDER: ReadonlyArray<ScopeResource> = Struct.keys(SCOPE_RESOURCES);
 
 /** A scope's actions, in the order a warning names them, with the verb it uses. */
 const SCOPE_ACTIONS = { create: "create", read: "read", update: "change", delete: "delete" } as const;
 type ScopeAction = keyof typeof SCOPE_ACTIONS;
-const ACTION_ORDER = Object.keys(SCOPE_ACTIONS) as ReadonlyArray<ScopeAction>;
+const ACTION_ORDER: ReadonlyArray<ScopeAction> = Struct.keys(SCOPE_ACTIONS);
 
 /** A DigitalOcean OAuth scope, `<resource>:<action>`. */
 interface Scope {
@@ -139,9 +141,10 @@ export const resourcesCoveredBy = (scopes: ReadonlySet<string>): ReadonlyArray<R
 
 const isOffered = (resourceType: string): resourceType is ResourceType => Object.hasOwn(SCOPES_OF_TYPE, resourceType);
 
-/** "a", "a and b", "a, b and c". */
-const listed = (words: ReadonlyArray<string>): string =>
-  words.length <= 1 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+/** The words with `last` before the last one: "a", "a and b", "a, b and c". */
+const joined = ({ words, last }: { readonly words: ReadonlyArray<string>; readonly last: string }): string =>
+  Arr.matchRight(words, { onEmpty: () => "", onNonEmpty: (before, end) => before.length === 0 ? end : `${before.join(", ")}${last}${end}` });
+const listed = (words: ReadonlyArray<string>): string => joined({ words, last: " and " });
 
 /**
  * The warning, read off the scopes alone, so it can never claim less than they allow: the resources it may change,
@@ -153,11 +156,11 @@ const warningOf = (scopes: ReadonlyArray<Scope>): string => {
   const changed = new Map<string, Array<string>>();
   for (const resource of resources.filter((one) => actionsOf(one).some((action) => action !== "read"))) {
     const verbs = listed(actionsOf(resource).map((action) => SCOPE_ACTIONS[action]));
-    changed.set(verbs, [...(changed.get(verbs) ?? []), SCOPE_RESOURCES[resource]]);
+    changed.set(verbs, [...pipe(Option.fromUndefinedOr(changed.get(verbs)), Option.getOrElse(() => [])), SCOPE_RESOURCES[resource]]);
   }
   const seen = resources.filter((resource) => actionsOf(resource).every((action) => action === "read")).map((resource) => SCOPE_RESOURCES[resource]);
   const clauses = [...changed].map(([verbs, nouns]) => `${verbs} ${listed(nouns)}`);
-  const changes = clauses.length <= 1 ? clauses.join("") : `${clauses.slice(0, -1).join(", ")}, and ${clauses[clauses.length - 1]}`;
+  const changes = joined({ words: clauses, last: ", and " });
   return `This credential can ${changes} in your DigitalOcean team. It can also see ${listed(seen)}; it can't see or change anything else, such as billing, DNS, Spaces or databases.`;
 };
 

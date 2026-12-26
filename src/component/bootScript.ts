@@ -1,3 +1,4 @@
+import { Array as Arr, Option, Record } from "effect";
 import { dockerNetwork, type NetworkPolicy } from "./network";
 
 /** DigitalOcean refuses user data over 64 KiB. */
@@ -10,7 +11,7 @@ export interface MountedFilesystem {
   readonly host: string;
   readonly exportPath: string;
   readonly containerPath: string;
-  readonly readOnly?: boolean;
+  readonly readOnly: boolean;
 }
 
 export interface BootScriptInput {
@@ -39,8 +40,8 @@ const ALLOWED_FLAGS: Readonly<Record<string, (value: string) => boolean>> = {
   "--security-opt": (value) => value === "no-new-privileges",
   "--network": (value) => value === "none" || value === "jivetask",
   "--mount": (value) => {
-    const mount = /^type=volume,source=jive-volume-\d+,target=([^,]+)(?:,readonly,volume-nocopy)?$/.exec(value);
-    return mount !== null && validPath(mount[1]!);
+    const maybeMount = Option.fromNullOr(/^type=volume,source=jive-volume-\d+,target=([^,]+)(?:,readonly,volume-nocopy)?$/.exec(value));
+    return Option.exists(Option.flatMap(maybeMount, Arr.get(1)), validPath);
   },
 };
 const FLAGS_WITHOUT_VALUE = new Set(["--rm"]);
@@ -56,33 +57,41 @@ const CONTAINER_PATH = /^\/[A-Za-z0-9._/-]+$/;
 const validPath = (path: string) =>
   CONTAINER_PATH.test(path) && !path.split("/").includes("..") && path.replace(/\/+$/, "") !== "";
 
-/** Why a worker's container can't be described safely, or null. */
-export function refusalOfContainer(input: Pick<BootScriptInput, "image" | "environment" | "filesystems">): string | null {
-  if (!IMAGE.test(input.image)) return `"${input.image}" is no image reference`;
+/** Why a worker's container can't be described safely, or none. */
+export function refusalOfContainer(input: Pick<BootScriptInput, "image" | "environment"> & {
+  readonly filesystems: ReadonlyArray<Pick<MountedFilesystem, "containerPath">>;
+}): Option.Option<string> {
+  if (!IMAGE.test(input.image)) return Option.some(`"${input.image}" is no image reference`);
   for (const [name, value] of Object.entries(input.environment)) {
-    if (!ENVIRONMENT_NAME.test(name)) return `"${name}" is no environment variable name`;
-    if (value.includes("\n") || value.includes("\r") || value.includes("\0")) return `the value of ${name} holds a line break or a NUL, which an env file can't carry`;
+    if (!ENVIRONMENT_NAME.test(name)) return Option.some(`"${name}" is no environment variable name`);
+    if (value.includes("\n") || value.includes("\r") || value.includes("\0")) return Option.some(`the value of ${name} holds a line break or a NUL, which an env file can't carry`);
   }
   for (const { containerPath } of input.filesystems) {
     if (!validPath(containerPath)) {
-      return `"${containerPath}" is no path a filesystem can be mounted at`;
+      return Option.some(`"${containerPath}" is no path a filesystem can be mounted at`);
     }
   }
-  return null;
+  return Option.none();
 }
 
-/** Why Docker flags would run the container with more than its own sandbox, or null: every flag must be allowed, with an allowed value. */
-export function refusalOfRunFlags(flags: ReadonlyArray<string>): string | null {
-  for (let index = 0; index < flags.length; index += 1) {
-    const flag = flags[index]!;
-    const allowed = ALLOWED_FLAGS[flag];
-    if (allowed === undefined) return `the container would run with ${flag}, which no task may`;
+/** Why Docker flags would run the container with more than its own sandbox, or none: every flag must be allowed, with an allowed value. */
+export function refusalOfRunFlags(flags: ReadonlyArray<string>): Option.Option<string> {
+  let isValue = false;
+  for (const [index, flag] of flags.entries()) {
+    if (isValue) {
+      isValue = false;
+      continue;
+    }
+    const maybeAllowed = Record.get(ALLOWED_FLAGS, flag);
+    if (Option.isNone(maybeAllowed)) return Option.some(`the container would run with ${flag}, which no task may`);
     if (FLAGS_WITHOUT_VALUE.has(flag)) continue;
-    const value = flags[index + 1];
-    if (value === undefined || !allowed(value)) return `the container would run with ${flag} ${value ?? ""}, which no task may`;
-    index += 1;
+    const maybeValue = Arr.get(flags, index + 1);
+    if (!Option.exists(maybeValue, maybeAllowed.value)) {
+      return Option.some(`the container would run with ${flag} ${Option.getOrElse(maybeValue, () => "")}, which no task may`);
+    }
+    isValue = true;
   }
-  return null;
+  return Option.none();
 }
 
 /** A word the shell reads as itself, whatever it holds. */
@@ -112,11 +121,11 @@ export function dockerRun(input: BootScriptInput): { readonly flags: ReadonlyArr
  * one-time secret. It never runs the container privileged: the run arguments are checked before anything is written.
  */
 export function bootScript(input: BootScriptInput): string {
-  const containerRefusal = refusalOfContainer(input);
-  if (containerRefusal !== null) throw new Error(containerRefusal);
+  const maybeContainerRefusal = refusalOfContainer(input);
+  if (Option.isSome(maybeContainerRefusal)) throw new Error(maybeContainerRefusal.value);
   const run = dockerRun(input);
-  const runRefusal = refusalOfRunFlags(run.flags);
-  if (runRefusal !== null) throw new Error(runRefusal);
+  const maybeRunRefusal = refusalOfRunFlags(run.flags);
+  if (Option.isSome(maybeRunRefusal)) throw new Error(maybeRunRefusal.value);
   const environment = Object.entries(input.environment).map(([name, value]) => `${name}=${value}`).join("\n");
   const deadlineSeconds = Math.floor(input.deadline / 1000);
   const filesystemLines = input.filesystems.map((filesystem, index) =>

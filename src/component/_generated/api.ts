@@ -17,6 +17,7 @@ import type * as digitalOceanApi_interface from "../digitalOceanApi/interface.js
 import type * as filesystems from "../filesystems.js";
 import type * as hashing from "../hashing.js";
 import type * as network from "../network.js";
+import type * as recordFunctions from "../recordFunctions.js";
 import type * as records from "../records.js";
 import type * as reports from "../reports.js";
 import type * as scopedCompute from "../scopedCompute.js";
@@ -24,6 +25,7 @@ import type * as signIn_impl from "../signIn/impl.js";
 import type * as signIn_interface from "../signIn/interface.js";
 import type * as sizes from "../sizes.js";
 import type * as system from "../system.js";
+import type * as workerRecord from "../workerRecord.js";
 import type * as workerScope from "../workerScope.js";
 import type * as workers from "../workers.js";
 
@@ -44,6 +46,7 @@ const fullApi: ApiFromModules<{
   filesystems: typeof filesystems;
   hashing: typeof hashing;
   network: typeof network;
+  recordFunctions: typeof recordFunctions;
   records: typeof records;
   reports: typeof reports;
   scopedCompute: typeof scopedCompute;
@@ -51,6 +54,7 @@ const fullApi: ApiFromModules<{
   "signIn/interface": typeof signIn_interface;
   sizes: typeof sizes;
   system: typeof system;
+  workerRecord: typeof workerRecord;
   workerScope: typeof workerScope;
   workers: typeof workers;
 }> = anyApi as any;

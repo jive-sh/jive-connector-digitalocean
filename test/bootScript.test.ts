@@ -9,6 +9,7 @@ const INPUT: BootScriptInput = {
   filesystems: [], network: { kind: "none" }, deadline: Date.parse("2026-12-02T08:00:00Z"), reportUrl: "https://acme.convex.site/jive/worker-report",
   reportSecret: "a".repeat(64),
 };
+const MOUNT = { host: "h", exportPath: "/e", containerPath: "/cache", readOnly: false };
 
 describe("the container is never privileged", () => {
   test.each([
@@ -28,14 +29,14 @@ describe("the container is never privileged", () => {
     { name: "the docker socket", flags: ["--mount", "type=volume,source=jive-volume-0,target=/x", "-v", "/var/run/docker.sock:/s"] },
     { name: "an allowed flag with no value", flags: ["--name"] },
   ])("refuses $name", ({ flags }) => {
-    expect(refusalOfRunFlags(flags)).not.toBeNull();
+    expect(Option.isSome(refusalOfRunFlags(flags))).toBe(true);
   });
 
   test.each<NetworkPolicy>([{ kind: "none" }, { kind: "internet" }, { kind: "addresses", addresses: ["10.0.0.0/8"] }])(
     "writes only allowed flags for a network of $kind, with filesystems",
     (network) => {
-      const run = dockerRun({ ...INPUT, network, filesystems: [{ host: "10.1.1.1", exportPath: "/t/s", containerPath: "/cache" }] });
-      expect(refusalOfRunFlags(run.flags)).toBeNull();
+      const run = dockerRun({ ...INPUT, network, filesystems: [{ ...MOUNT, host: "10.1.1.1", exportPath: "/t/s" }] });
+      expect(refusalOfRunFlags(run.flags)).toEqual(Option.none());
     },
   );
 
@@ -44,19 +45,19 @@ describe("the container is never privileged", () => {
     expect(script).toContain("'ghcr.io/open-empires/gate-compile:1.0.0' '--privileged' '-v' '/:/host'");
   });
 
-  test.each<{ name: string; input: Partial<BootScriptInput> }>([
-    { name: "an image that is a flag", input: { image: "--privileged" } },
-    { name: "an image with a second word", input: { image: "alpine --privileged" } },
-    { name: "an image with a quote", input: { image: "alpine'" } },
-    { name: "an environment name with a space", input: { environment: { "A B": "x" } } },
-    { name: "a value with a line break", input: { environment: { A: "x\nB=y" } } },
-    { name: "a filesystem at the root", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/" }] } },
-    { name: "a filesystem path climbing out", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/a/../b" }] } },
-    { name: "a read-only path injecting a mount option", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/input,rw", readOnly: true }] } },
-    { name: "a filesystem path Docker's mount syntax would split", input: { filesystems: [{ host: "h", exportPath: "/e", containerPath: "/a,source=/" }] } },
+  test.each<{ name: string; input: BootScriptInput }>([
+    { name: "an image that is a flag", input: { ...INPUT, image: "--privileged" } },
+    { name: "an image with a second word", input: { ...INPUT, image: "alpine --privileged" } },
+    { name: "an image with a quote", input: { ...INPUT, image: "alpine'" } },
+    { name: "an environment name with a space", input: { ...INPUT, environment: { "A B": "x" } } },
+    { name: "a value with a line break", input: { ...INPUT, environment: { A: "x\nB=y" } } },
+    { name: "a filesystem at the root", input: { ...INPUT, filesystems: [{ ...MOUNT, containerPath: "/" }] } },
+    { name: "a filesystem path climbing out", input: { ...INPUT, filesystems: [{ ...MOUNT, containerPath: "/a/../b" }] } },
+    { name: "a read-only path injecting a mount option", input: { ...INPUT, filesystems: [{ ...MOUNT, containerPath: "/input,rw", readOnly: true }] } },
+    { name: "a filesystem path Docker's mount syntax would split", input: { ...INPUT, filesystems: [{ ...MOUNT, containerPath: "/a,source=/" }] } },
   ])("refuses $name", ({ input }) => {
-    expect(refusalOfContainer({ ...INPUT, ...input })).not.toBeNull();
-    expect(() => bootScript({ ...INPUT, ...input })).toThrow();
+    const reason = Option.getOrThrow(refusalOfContainer(input));
+    expect(() => bootScript(input)).toThrow(reason);
   });
 });
 
@@ -69,7 +70,7 @@ describe("the boot script", () => {
   test("each mount has its own access mode in the NFS driver and the container", () => {
     const script = bootScript({ ...INPUT, filesystems: [
       { host: "10.1.0.2", exportPath: "/team/input", containerPath: "/input", readOnly: true },
-      { host: "10.1.0.3", exportPath: "/team/cache", containerPath: "/cache" },
+      { host: "10.1.0.3", exportPath: "/team/cache", containerPath: "/cache", readOnly: false },
       { host: "10.1.0.4", exportPath: "/team/out", containerPath: "/out", readOnly: false },
     ] });
     expect(script).toContain("--opt 'o=addr=10.1.0.2,nfsvers=4.1,ro' --opt 'device=:/team/input' jive-volume-0 ");
@@ -116,7 +117,7 @@ describe("the network a step's kind allows", () => {
 
   test("none: the host may use HTTPS and DNS and reach its filesystems' NFS, and the container gets no network", () => {
     const { outbound } = firewallRules({ policy: { kind: "none" }, filesystemHosts: ["10.1.1.1"] });
-    expect(outbound.map(({ protocol, ports, addresses }) => `${protocol}:${ports}:${addresses.join(",")}`)).toEqual([
+    expect(outbound.map(({ protocol, maybePorts, addresses }) => `${protocol}:${Option.getOrThrow(maybePorts)}:${addresses.join(",")}`)).toEqual([
       "tcp:443:0.0.0.0/0,::/0", "udp:53:0.0.0.0/0,::/0", "tcp:53:0.0.0.0/0,::/0", "tcp:2049:10.1.1.1/32",
     ]);
     expect(dockerNetwork({ kind: "none" })).toEqual({ setup: [], runArguments: ["--network", "none"] });
@@ -137,7 +138,7 @@ describe("the network a step's kind allows", () => {
     { name: "no addresses", policy: { kind: "addresses", addresses: [] } },
     { name: "port 0", policy: { kind: "addresses", addresses: ["10.0.0.0/8"], ports: [0] } },
   ])("refuses $name", ({ policy }) => {
-    expect(refusalOfPolicy(policy)).not.toBeNull();
+    expect(Option.isSome(refusalOfPolicy(policy))).toBe(true);
   });
 });
 

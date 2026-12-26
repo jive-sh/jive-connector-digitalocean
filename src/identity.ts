@@ -9,8 +9,13 @@ import { NFS_REGIONS } from "./regions";
 export const digitalOceanIdentity = {
   system: "digitalocean",
   name: "DigitalOcean",
-  connect: {
-    inputs: [{ name: "region", input: { _tag: "Choice", options: NFS_REGIONS } }],
-    steps: [{ kind: "oauth-pkce" }, { kind: "done" }],
+  signIn: {
+    _tag: "Offered",
+    declaration: {
+      inputs: [{ name: "region", input: { _tag: "Choice", options: NFS_REGIONS } }],
+      steps: [{ kind: "oauth-pkce" }, { kind: "done" }],
+    },
   },
+  reach: "account",
+  passkeySites: [],
 } as const satisfies ConnectorIdentity;

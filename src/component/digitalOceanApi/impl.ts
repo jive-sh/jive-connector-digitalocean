@@ -79,7 +79,8 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     if (response.status < 200 || response.status >= 300) {
       const said = yield* pipe(response.json, Effect.map((body) => Option.getOrUndefined(decodeRefusal(body))?.message), Effect.orElseSucceed(() => undefined));
       const transient = response.status === 408 || response.status === 429 || (response.status >= 500 && response.status < 600);
-      return yield* Effect.fail(failed(`it answered HTTP ${response.status}${said === undefined ? "" : `: ${redacted(said)}`}`, transient));
+      const detail = `it answered HTTP ${response.status}${said === undefined ? "" : `: ${redacted(said)}`}`;
+      return yield* Effect.fail(response.status === 401 ? new DigitalOceanRequestFailed({ purpose: input.purpose, detail, signInExpired: true }) : failed(detail, transient));
     }
     if (input.expectedStatus !== undefined && response.status !== input.expectedStatus) {
       return yield* Effect.fail(failed(`it answered HTTP ${response.status} where HTTP ${input.expectedStatus} was required`));

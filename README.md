@@ -82,6 +82,10 @@ so that scope comes with checking filesystem, not worker.
 
 The installing app reads each connection’s enabled `resources` from `connection:forOrganization({ organization })`. It reads `connection:request({ requested, replacing })` to get the scopes and warning. It uses those scopes in the consent link. When replacing a connection, the warning names the enabled types that will lose access. The package still exports `digitalOceanOAuth.scopes`, the union for callers that explicitly request both types.
 
+### Account status
+
+`connection.forOrganization` answers each account's `status`: `Connected` or `SignInExpired`. A sign-in expires when DigitalOcean answers a call with HTTP 401 ([DigitalOcean's API](https://docs.digitalocean.com/reference/api/reference/security/)), or refuses a renewal with `invalid_grant` or with HTTP 401 `invalid_request`. DigitalOcean doesn't document how it refuses a renewal. The first is the OAuth standard's answer, and the second is [what others have seen](https://github.com/OpenHands/OpenHands/pull/18706). The person signs in again to clear it. A missing permission (403), a rate limit, an outage or a timeout changes nothing. The status changes when a call finds out: nothing asks DigitalOcean on a schedule.
+
 ### Connections and teams
 
 `connection:forOrganization` lists each connection available to the organization. A direct connection and a shared

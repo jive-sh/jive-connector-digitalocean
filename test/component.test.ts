@@ -1,8 +1,9 @@
+import { Option } from "effect";
 import { $ } from "bun";
 import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
-import { open, seal } from "jive-abstract-connector";
+import { openCredential, sealCredential } from "jive-abstract-connector";
 import { digitalOceanOAuth } from "../src/oauth";
 import { credentialFor, OFFERED_TYPES } from "../src/component/credential";
 import schema from "../src/component/schema";
@@ -179,7 +180,7 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
   /** Stores the credential exactly as 0.2.0 sealed it: no `account`. */
   const storeLegacy = async (expiresAt: number): Promise<string> => {
     const blob = JSON.stringify({ accessToken: ACCESS_TOKEN, refreshToken: REFRESH_TOKEN, expiresAt, clientId: digitalOceanOAuth.clientId, region: "atl1" });
-    const sealed = await seal(process.env["CONNECTION_KEY"], blob, binding);
+    const sealed = await sealCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), blob, binding);
     if (typeof sealed === "string") throw new Error(sealed);
     const stored = await t.run((ctx) => ctx.db.insert("connections", {
       organization: LEGACY_ORGANIZATION, system: "digitalocean", account: { id: "team-uuid", name: "DigitalOcean team Acme" }, reach: ["decomp"],
@@ -191,7 +192,7 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
   const legacyCaller = { holder: WORKFLOW.holder, organization: LEGACY_ORGANIZATION };
   const sealedBlob = async (id: string) => {
     const [row] = await t.run((ctx) => ctx.db.query("connections").filter((q) => q.eq(q.field("_id"), id)).collect());
-    const opened = await open(process.env["CONNECTION_KEY"], row as any, binding);
+    const opened = await openCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), row as any, binding);
     if (typeof opened === "string") throw new Error(opened);
     return { row, credential: JSON.parse(opened.plaintext) };
   };
@@ -1639,5 +1640,54 @@ describe("upgrading a mounted connector in place", () => {
         ],
       }),
     ]);
+  });
+});
+
+describe("the account's status", () => {
+  const status = async () => (await query("connection:forOrganization", { organization: ORGANIZATION }))[0].status;
+  const endsSoon = () => t.run(async (ctx) => {
+    for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+  });
+  const signInAgain = () => action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested: OFFERED_TYPES });
+  beforeEach(() => allow([RUN]));
+
+  test("is expired once DigitalOcean refuses the token, until the person signs in again", async () => {
+    expect(await status()).toEqual({ _tag: "Connected" });
+    cloud.everyCall = () => Response.json({ id: "Unauthorized", message: "Unable to authenticate you" }, { status: 401 });
+    expect(await create()).toMatchObject({ status: "refused", reason: expect.stringContaining("sign in again") });
+    expect(await status()).toEqual({ _tag: "SignInExpired" });
+    cloud.everyCall = undefined;
+    expect(await signInAgain()).toMatchObject({ status: "connected", connection });
+    expect(await status()).toEqual({ _tag: "Connected" });
+  });
+
+  test.each([
+    { name: "HTTP 400 invalid_grant", renewalAnswer: () => Response.json({ error: "invalid_grant" }, { status: 400 }) },
+    { name: "HTTP 401 invalid_request, seen for a used refresh token", renewalAnswer: () => Response.json({ error: "invalid_request" }, { status: 401 }) },
+  ])("is expired once a renewal gets $name", async ({ renewalAnswer }) => {
+    await endsSoon();
+    cloud.renewalAnswer = renewalAnswer;
+    expect(await create()).toMatchObject({ status: "refused", reason: expect.stringContaining("sign in again") });
+    expect(await status()).toEqual({ _tag: "SignInExpired" });
+  });
+
+  test.each([
+    { name: "HTTP 400 invalid_request, a malformed request", renewalAnswer: () => Response.json({ error: "invalid_request" }, { status: 400 }) },
+    { name: "an outage", renewalAnswer: () => new Response("unavailable", { status: 503 }) },
+  ])("stays connected when a renewal gets $name", async ({ renewalAnswer }) => {
+    await endsSoon();
+    cloud.renewalAnswer = renewalAnswer;
+    expect(await create()).toMatchObject({ status: "refused" });
+    expect(await status()).toEqual({ _tag: "Connected" });
+  });
+
+  test.each([
+    { name: "a missing permission", answer: () => Response.json({ id: "Forbidden", message: "You are not authorized to perform this operation" }, { status: 403 }) },
+    { name: "a rate limit", answer: () => Response.json({ id: "too_many_requests" }, { status: 429 }) },
+    { name: "an outage", answer: () => new Response(null, { status: 503 }) },
+  ])("stays connected after $name", async ({ answer }) => {
+    cloud.everyCall = answer;
+    expect(await create()).toMatchObject({ status: "refused" });
+    expect(await status()).toEqual({ _tag: "Connected" });
   });
 });

@@ -28,7 +28,7 @@ export function* workerScope(input: {
 }): Effect.fn.Return<Option.Option<WorkerScope>, DigitalOceanRequestFailed> {
   const { maybeConfigured, organization, pool } = input;
   if (Option.isNone(maybeConfigured)) return Option.none();
-  if (compute.resourceTypes.worker.createdIn.id.parse(maybeConfigured.value) === null) {
+  if (Option.isNone(compute.resourceTypes.worker.createdIn.id.parseId(maybeConfigured.value))) {
     return yield* Effect.fail(new DigitalOceanRequestFailed({ purpose: "scope worker cleanup", detail: "WORKER_SCOPED_POOL must name one compute pool" }));
   }
   if (maybeConfigured.value !== pool) return Option.none();
@@ -41,7 +41,7 @@ export function* poolScope({ organization, pool }: { readonly organization: stri
 }
 
 export function belongsToPool({ record, scope }: { readonly record: Doc<"workers">; readonly scope: WorkerScope }): boolean {
-  return record.organization === scope.organization && compute.resourceTypes.worker.id.parse(record.worker)?.reach === scope.pool;
+  return record.organization === scope.organization && Option.getOrUndefined(compute.resourceTypes.worker.id.parseId(record.worker))?.reach === scope.pool;
 }
 
 /** Conflicting ownership tags are ambiguous even when the listing matched the requested tag. */

@@ -8,6 +8,8 @@ export class DigitalOceanRequestFailed extends Data.TaggedError("DigitalOceanReq
   readonly purpose: string;
   readonly detail: string;
   readonly code?: "transientRequest";
+  /** DigitalOcean no longer takes the token: HTTP 401 (https://docs.digitalocean.com/reference/api/reference/security/). A missing permission is 403. */
+  readonly signInExpired?: true;
 }> {
   override get message(): string {
     return `DigitalOcean could not ${this.purpose}: ${this.detail}`;

@@ -58,6 +58,10 @@ export const cloud = {
   revoked: [] as Array<string>,
   /** Part of a "METHOD path" whose calls are answered with an error. */
   failing: undefined as string | undefined,
+  /** What every call made with the sign-in's token is answered with, however good the token. */
+  everyCall: undefined as (() => Response) | undefined,
+  /** What the token endpoint answers a renewal with, instead of tokens. */
+  renewalAnswer: undefined as (() => Response) | undefined,
   /** Appended to the failing call's message, to check it is cut from what the connector repeats. */
   failingSecret: undefined as string | undefined,
   /** Every call that would change something, as "METHOD path". */
@@ -91,6 +95,8 @@ export function resetCloud(): void {
   cloud.beforeShareCreate = undefined;
   cloud.existingShareReplyStatus = 409;
   cloud.shareReadback = undefined;
+  cloud.everyCall = undefined;
+  cloud.renewalAnswer = undefined;
   Object.assign(otherTeamCloud, { droplets: [], firewalls: [], shares: [], tags: [] });
   Object.assign(cloud, { droplets: [], firewalls: [], tags: [], refreshToken: REFRESH_TOKEN, consentScopes: digitalOceanOAuth.scopes.join(" "), shares: [], revoked: [], failing: undefined, failingSecret: undefined, writes: [], nextId: 1000 });
 }
@@ -107,6 +113,7 @@ const dropletJson = (d: FakeDroplet) => ({ id: d.id, name: d.name, status: d.sta
 const shareJson = (s: FakeShare) => ({ id: s.id, name: s.name, region: s.region, size_gib: s.sizeGib, status: s.status, host: s.host, mount_path: s.mountPath, vpc_ids: s.vpcIds });
 
 async function api(request: Request, path: string): Promise<Response> {
+  if (cloud.everyCall !== undefined) return cloud.everyCall();
   const authorization = request.headers.get("authorization");
   const otherTeam = authorization === `Bearer ${OTHER_ACCESS_TOKEN}`;
   const shared = authorization === `Bearer ${SHARED_ACCESS_TOKEN}`;
@@ -224,6 +231,7 @@ async function oauth(request: Request, path: string): Promise<Response> {
       return Response.json({ error: "invalid_grant", error_description: LEAK }, { status: 400 });
     }
     if (form.get("grant_type") === "refresh_token") {
+      if (cloud.renewalAnswer !== undefined) return cloud.renewalAnswer();
       // DigitalOcean takes a refresh token once: each refresh answers a new one, and only the newest works.
       if (form.get("refresh_token") !== cloud.refreshToken) return Response.json({ error: "invalid_grant" }, { status: 400 });
       cloud.refreshToken = `${REFRESH_TOKEN}-${cloud.nextId++}`;

@@ -55,6 +55,22 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      completeSetupStep: FunctionReference<
+        "action",
+        "internal",
+        { connection: string; organization: string; step: string },
+        | { status: "completed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      configurePasskeySigner: FunctionReference<
+        "mutation",
+        "internal",
+        { key: string; organization: string; signer: string },
+        null,
+        Name
+      >;
       connect: FunctionReference<
         "action",
         "internal",
@@ -131,6 +147,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           connection: string;
           expiresAt: number | null;
           resources: Array<{ provider: string; resourceType: string }>;
+          setup: Array<{
+            _tag: "OrganizationPasskey";
+            completedAt?: number;
+            instructions: string;
+            rpId: string;
+            signerConfigured: boolean;
+            step: string;
+            url?: string;
+          }>;
+          status:
+            | { _tag: "Connected" }
+            | { _tag: "SetupIncomplete"; missing: Array<string> }
+            | { _tag: "SignInExpired" };
         }>,
         Name
       >;

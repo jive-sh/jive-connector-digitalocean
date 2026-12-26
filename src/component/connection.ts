@@ -3,7 +3,8 @@ import { digitalOceanIdentity } from "../identity";
 import { mutation } from "./_generated/server";
 import { connector } from "./connector";
 
-export const { status, forOrganization, types, schema, forget, allow, issue, sealedOf, beginRefresh, reseal, releaseRefresh } = connector.connection;
+export const { status, forOrganization, types, schema, forget, allow, issue, sealedOf, beginRefresh, reseal, releaseRefresh, expireSignIn, recordSetupStep, configurePasskeySigner, passkeySignerOf } = connector.connection;
+export const completeSetupStep: typeof connector.connection.completeSetupStep = connector.connection.completeSetupStep;
 export const store: typeof connector.connection.store = connector.connection.store;
 export const ofOrganization: typeof connector.connection.ofOrganization = connector.connection.ofOrganization;
 export const activateAdditionalAccounts: typeof connector.connection.activateAdditionalAccounts = connector.connection.activateAdditionalAccounts;

@@ -1,6 +1,6 @@
 import { makeFunctionReference } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { Effect, pipe } from "effect";
+import { Effect, Option, pipe } from "effect";
 import type { SystemFailure } from "jive-abstract-connector";
 import { workerState } from "jive-resource-provider-compute";
 import { connector, system } from "./connector";
@@ -209,18 +209,18 @@ export const removeMachine = internalAction({
     if ((connection !== undefined || retry !== 0) && record.connection !== connection) return;
     if (record.connection !== undefined) {
       if (!hasEnded(record.state) && Date.now() < record.deadline) return;
-      const failure = await connector.withStoredConnection(ctx, {
+      const outcome = await connector.maintainStoredResource(ctx, {
         connection: record.connection, organization: record.organization, resourceType: "worker", id: record.worker,
       }, ({ token }) => pipe(
         system.removeStoredWorker({ ctx, token, record }),
         // Leave time to persist the retry before runSystem interrupts its callback.
         Effect.timeoutOrElse({
           duration: "15 seconds",
-          orElse: () => Effect.fail<SystemFailure>({ _tag: "SystemFailure", code: "transientRequest", message: "DigitalOcean cleanup timed out" }),
+          orElse: () => Effect.fail<SystemFailure>({ _tag: "SystemFailure", maybeCode: Option.some("transientRequest"), message: "DigitalOcean cleanup timed out" }),
         }),
         Effect.tapError((error) => {
           const delay = CLEANUP_RETRY_DELAYS_MS[retry];
-          if (error.code !== "transientRequest" || delay === undefined) return Effect.void;
+          if (error._tag !== "SystemFailure" || !Option.contains(error.maybeCode, "transientRequest") || delay === undefined) return Effect.void;
           return Effect.promise(async () => {
             await ctx.scheduler.runAfter(delay, makeFunctionReference<"action">("records:removeMachine"), {
               tag, connection: record.connection, retry: retry + 1,
@@ -228,7 +228,7 @@ export const removeMachine = internalAction({
           });
         }),
       ));
-      if (failure !== null) console.warn(`Cleanup pending for ${record.worker} on its original connection: ${failure.reason}`);
+      if (outcome.status === "refused") console.warn(`Cleanup pending for ${record.worker} on its original connection: ${outcome.reason}`);
       return;
     }
     // A retry must never fall through to legacy team lookup if its attachment is missing.

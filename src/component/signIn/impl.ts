@@ -1,4 +1,4 @@
-import { Clock, Effect, Layer, Schema, pipe } from "effect";
+import { Clock, Effect, Layer, Option, Schema, pipe } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/http";
 import { DigitalOceanSignIn, SignInFailed, type IDigitalOceanSignIn } from "./interface";
 
@@ -11,6 +11,17 @@ const TokenReply = Schema.Struct({
   scope: Schema.optionalKey(Schema.String),
 });
 
+const Refusal = Schema.Struct({ error: Schema.String });
+
+/**
+ * Whether the token endpoint said the grant is no longer valid. DigitalOcean's own docs don't say how it refuses a
+ * renewal. The OAuth standard's answer is `invalid_grant` (https://www.rfc-editor.org/rfc/rfc6749#section-5.2). A used
+ * refresh token has been seen to get HTTP 401 with `invalid_request` (https://github.com/OpenHands/OpenHands/pull/18706);
+ * the standard gives a malformed request HTTP 400 with that word, so only 401 counts.
+ */
+const endsGrant = ({ status, error }: { readonly status: number; readonly error: string }): boolean =>
+  error === "invalid_grant" || (status === 401 && error === "invalid_request");
+
 /** DigitalOcean's OAuth endpoints at `url`: its own, or a test's fake. */
 export const digitalOceanSignInLayer = (url: string) => Layer.effect(DigitalOceanSignIn, Effect.gen(function* () {
   const client = yield* HttpClient.HttpClient;
@@ -18,7 +29,11 @@ export const digitalOceanSignInLayer = (url: string) => Layer.effect(DigitalOcea
   const tokens = (form: Record<string, string>) => Effect.gen(function* () {
     const request = pipe(HttpClientRequest.post(`${url}/token`), HttpClientRequest.bodyUrlParams(form));
     const response = yield* pipe(client.execute(request), Effect.mapError(() => new SignInFailed({ code: "unreachable" })));
-    if (response.status < 200 || response.status >= 300) return yield* Effect.fail(new SignInFailed({ code: "refused" }));
+    if (response.status < 200 || response.status >= 300) {
+      const refusal = yield* pipe(response.json, Effect.flatMap(Schema.decodeUnknownEffect(Refusal)), Effect.option);
+      const ended = Option.isSome(refusal) && endsGrant({ status: response.status, error: refusal.value.error });
+      return yield* Effect.fail(new SignInFailed({ code: "refused", ...(ended ? { signInExpired: true as const } : {}) }));
+    }
     const json = yield* pipe(response.json, Effect.mapError(() => new SignInFailed({ code: "malformed" })));
     const reply = yield* pipe(Schema.decodeUnknownEffect(TokenReply)(json), Effect.mapError(() => new SignInFailed({ code: "malformed" })));
     const now = yield* Clock.currentTimeMillis;

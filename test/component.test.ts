@@ -273,7 +273,12 @@ describe("connecting", () => {
     { name: "a region outside the declared choices", brought: { ...CONSENT, inputs: { region: "sfo2" } } },
     { name: "no inputs", brought: Struct.omit(CONSENT, ["inputs"]) },
   ])("$name connects nothing", async ({ brought }) => {
-    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob: JSON.stringify(brought), requested: EVERY_RESOURCE_TYPE });
+    const answer = await action("connection:connect", {
+      organization: "org-other",
+      reach: ["x"],
+      blob: JSON.stringify(brought),
+      requested: EVERY_RESOURCE_TYPE,
+    });
     expect(answer).toMatchObject({ status: "refused" });
   });
 
@@ -370,7 +375,12 @@ describe("several DigitalOcean teams in one organization", () => {
   /** Connects the organization's second team, and lets the workflow run workers through it too. */
   const connectOtherTeam = async (): Promise<string> => {
     const other = connectedAs(
-      await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: EVERY_RESOURCE_TYPE }),
+      await action("connection:connect", {
+        organization: ORGANIZATION,
+        reach: ["decomp"],
+        blob: consent({ code: OTHER_CODE }),
+        requested: EVERY_RESOURCE_TYPE,
+      }),
     );
     await mutation("connection:allow", {
       connection: other,

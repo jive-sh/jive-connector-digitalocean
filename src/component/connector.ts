@@ -19,6 +19,7 @@ export const system: ReturnType<typeof digitalOceanSystem> = digitalOceanSystem(
   oauthUrl: () => checkedUrl("DIGITALOCEAN_OAUTH_URL", DIGITALOCEAN_OAUTH_URL),
   reportUrl: () => Option.fromUndefinedOr(process.env["WORKER_REPORT_URL"]),
   scopedPool: () => Option.fromUndefinedOr(process.env["WORKER_SCOPED_POOL"]),
+  connectionKey: () => Option.fromUndefinedOr(process.env["CONNECTION_KEY"]),
 });
 
 export const connector: ReturnType<typeof defineConnector<readonly [typeof scopedCompute], SealedCredential>> = defineConnector({

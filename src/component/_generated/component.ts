@@ -541,7 +541,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 }
               | { kind: "internet" };
             pool: string;
-            timeoutSeconds: number;
+            timeoutSeconds?: number;
           };
         },
         | {
@@ -550,6 +550,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              image?: string;
               machines: number;
               name: string;
               output: string | null;
@@ -599,7 +600,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 }
               | { kind: "internet" };
             pool: string;
-            timeoutSeconds: number;
+            timeoutSeconds?: number;
           };
         },
         | {
@@ -608,6 +609,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              image?: string;
               machines: number;
               name: string;
               output: string | null;
@@ -644,6 +646,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              image?: string;
               machines: number;
               name: string;
               output: string | null;
@@ -672,6 +675,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              image?: string;
               machines: number;
               name: string;
               output: string | null;
@@ -715,6 +719,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              image?: string;
               machines: number;
               name: string;
               output: string | null;
@@ -762,7 +767,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           caller: { holder: string; organization: string };
-          changes: {};
+          changes: {
+            command?: Array<string>;
+            environment?: Record<string, string>;
+            image?: string;
+          };
           connection: string;
           id: string;
         },
@@ -772,6 +781,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               endedAt: number | null;
               exitCode: number | null;
               id: string;
+              image?: string;
               machines: number;
               name: string;
               output: string | null;

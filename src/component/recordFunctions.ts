@@ -1,6 +1,6 @@
 import { makeFunctionReference } from "convex/server";
 import { v, type Infer } from "convex/values";
-import { workerState } from "jive-resource-provider-compute";
+import { network, workerState } from "jive-resource-provider-compute";
 import type { Doc } from "./_generated/dataModel";
 import type { FoundWorker } from "./workerRecord";
 
@@ -11,6 +11,15 @@ import type { FoundWorker } from "./workerRecord";
 
 const tag = v.string();
 const now = v.number();
+
+export const launchConfigValidator = v.object({
+  image: v.string(),
+  command: v.array(v.string()),
+  sealedEnvironment: v.object({ sealed: v.string(), keyVersion: v.number() }),
+  size: v.string(),
+  network,
+  filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.boolean() })),
+});
 
 export const findArgs = v.object({ organization: v.string(), worker: v.string() });
 export const tagArgs = v.object({ tag });
@@ -25,10 +34,19 @@ export const insertArgs = v.object({
   account: v.string(),
   region: v.string(),
   reportSecretHash: v.string(),
-  deadline: v.number(),
+  deadline: v.optional(v.number()),
+  launchConfig: v.optional(launchConfigValidator),
   now,
 });
-export const stopProvisioningArgs = v.object({ tag, connection: v.string(), failure: v.optional(v.string()) });
+export const beginUpdateArgs = v.object({ tag, reportSecretHash: v.string() });
+export const finishUpdateArgs = v.object({ tag, dropletId: v.number(), launchConfig: launchConfigValidator });
+export const cancelUpdateArgs = v.object({ tag, reportSecretHash: v.optional(v.string()) });
+export const stopProvisioningArgs = v.object({
+  tag,
+  connection: v.string(),
+  failure: v.optional(v.string()),
+  dropletDeleted: v.optional(v.boolean()),
+});
 export const attachMachineArgs = v.object({ tag, dropletId: v.optional(v.number()), firewallId: v.optional(v.string()) });
 export const identifyDropletArgs = v.object({ tag, connection: v.string(), dropletId: v.number() });
 export const endArgs = v.object({ tag, state: workerState, exitCode: v.union(v.number(), v.null()), now, failure: v.optional(v.string()) });
@@ -53,6 +71,9 @@ export const records = {
   inPool: makeFunctionReference<"query", Infer<typeof inPoolArgs>, Array<Doc<"workers">>>("records:inPool"),
   /** Answers the new row's id, or null when a worker of that id already exists. */
   insert: makeFunctionReference<"mutation", Infer<typeof insertArgs>, unknown>("records:insert"),
+  beginUpdate: makeFunctionReference<"mutation", Infer<typeof beginUpdateArgs>, boolean>("records:beginUpdate"),
+  finishUpdate: makeFunctionReference<"mutation", Infer<typeof finishUpdateArgs>, boolean>("records:finishUpdate"),
+  cancelUpdate: makeFunctionReference<"mutation", Infer<typeof cancelUpdateArgs>, void>("records:cancelUpdate"),
   attachMachine: makeFunctionReference<"mutation", Infer<typeof attachMachineArgs>, boolean>("records:attachMachine"),
   identifyDroplet: makeFunctionReference<"mutation", Infer<typeof identifyDropletArgs>, boolean>("records:identifyDroplet"),
   stopProvisioning: makeFunctionReference<"mutation", Infer<typeof stopProvisioningArgs>, void>("records:stopProvisioning"),

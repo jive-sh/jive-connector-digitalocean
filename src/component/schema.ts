@@ -1,7 +1,7 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import { connectionTables } from "jive-abstract-connector";
-import { workerState } from "jive-resource-provider-compute";
+import { network, workerState } from "jive-resource-provider-compute";
 
 // The component's own tables; an installing app can't read them, and a credential is stored only sealed.
 export default defineSchema({
@@ -41,7 +41,19 @@ export default defineSchema({
     firewallId: v.union(v.string(), v.null()),
     /** sha256 of the one-time report secret, hex. Null once a report used it. */
     reportSecretHash: v.union(v.string(), v.null()),
-    deadline: v.number(),
+    /** Milliseconds since the epoch; null for persistent workers with no timeout expiry. */
+    deadline: v.union(v.number(), v.null()),
+    /** Launch configuration saved for in-place `update`; absent on pre-0.6.0 worker records. */
+    launchConfig: v.optional(
+      v.object({
+        image: v.string(),
+        command: v.array(v.string()),
+        sealedEnvironment: v.object({ sealed: v.string(), keyVersion: v.number() }),
+        size: v.string(),
+        network,
+        filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.boolean() })),
+      }),
+    ),
     state: workerState,
     exitCode: v.union(v.number(), v.null()),
     /** Why a worker that failed to start failed, in DigitalOcean's words where it refused; absent otherwise. */

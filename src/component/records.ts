@@ -6,8 +6,11 @@ import { connector, system } from "./connector";
 import {
   acceptReportArgs,
   attachMachineArgs,
+  beginUpdateArgs,
+  cancelUpdateArgs,
   endArgs,
   findArgs,
+  finishUpdateArgs,
   freshShareArgs,
   identifyDropletArgs,
   inPoolArgs,
@@ -39,6 +42,7 @@ const EMPTY = Schema.encodeSync(
     dropletId: Schema.OptionFromNullOr(Schema.Number),
     firewallId: Schema.OptionFromNullOr(Schema.String),
     reportSecretHash: Schema.OptionFromNullOr(Schema.String),
+    deadline: Schema.OptionFromNullOr(Schema.Number),
     exitCode: Schema.OptionFromNullOr(Schema.Number),
     output: Schema.OptionFromNullOr(Schema.Never),
     endedAt: Schema.OptionFromNullOr(Schema.Number),
@@ -48,6 +52,7 @@ const EMPTY = Schema.encodeSync(
   dropletId: Option.none(),
   firewallId: Option.none(),
   reportSecretHash: Option.none(),
+  deadline: Option.none(),
   exitCode: Option.none(),
   output: Option.none(),
   endedAt: Option.none(),
@@ -140,6 +145,8 @@ export const insert = internalMutation({
     );
     if (Option.isSome(maybeExisting)) return;
     const maybeConnection = Option.fromUndefinedOr(args.connection);
+    const maybeDeadline = Option.fromUndefinedOr(args.deadline);
+    const maybeLaunchConfig = Option.fromUndefinedOr(args.launchConfig);
     const id = await ctx.db.insert("workers", {
       ...EMPTY,
       organization: args.organization,
@@ -150,12 +157,15 @@ export const insert = internalMutation({
       region: args.region,
       ...Option.match(maybeConnection, { onNone: () => ({}), onSome: (connection) => ({ connection, provisioning: true }) }),
       reportSecretHash: args.reportSecretHash,
-      deadline: args.deadline,
+      ...Option.match(maybeDeadline, { onNone: () => ({}), onSome: (deadline) => ({ deadline }) }),
+      ...Option.match(maybeLaunchConfig, { onNone: () => ({}), onSome: (launchConfig) => ({ launchConfig }) }),
       state: "starting",
       createdAt: args.now,
     });
-    // Whoever asks next, or nobody: at the deadline its machine is removed.
-    await ctx.scheduler.runAt(args.deadline + DEADLINE_GRACE_MS, records.removeMachine, cleanupTarget({ tag: args.tag, maybeConnection }));
+    // Whoever asks next, or nobody: at the deadline its machine is removed. Persistent workers have no deadline.
+    if (Option.isSome(maybeDeadline)) {
+      await ctx.scheduler.runAt(maybeDeadline.value + DEADLINE_GRACE_MS, records.removeMachine, cleanupTarget({ tag: args.tag, maybeConnection }));
+    }
     // Outlive the connector's call limit even if the action dies without a finalizer.
     if (Option.isSome(maybeConnection)) {
       await ctx.scheduler.runAfter(60_000, records.stopProvisioning, {
@@ -165,6 +175,62 @@ export const insert = internalMutation({
       });
     }
     return id;
+  },
+});
+
+/** Marks an active worker as updating and rotates its report secret so the replaced droplet cannot report after shutdown. */
+export const beginUpdate = internalMutation({
+  args: beginUpdateArgs.fields,
+  handler: async (ctx, { tag, reportSecretHash }) => {
+    const maybeFound = await foundByTag(ctx, tag);
+    if (Option.isNone(maybeFound)) return false;
+    const { row, record } = maybeFound.value;
+    if (
+      record.provisioning ||
+      hasEnded(record.state) ||
+      Option.isSome(record.maybeMachineRemovedAt) ||
+      Option.exists(record.maybeDeadline, (deadline) => Date.now() >= deadline)
+    ) {
+      return false;
+    }
+    await ctx.db.patch(row._id, { provisioning: true, reportSecretHash });
+    return true;
+  },
+});
+
+/** Commits a replacement droplet and launch config after an in-place update. */
+export const finishUpdate = internalMutation({
+  args: finishUpdateArgs.fields,
+  handler: async (ctx, { tag, dropletId, launchConfig }) => {
+    const maybeFound = await foundByTag(ctx, tag);
+    if (Option.isNone(maybeFound)) return false;
+    const { row, record } = maybeFound.value;
+    const stopped = hasEnded(record.state);
+    await ctx.db.replace(row._id, {
+      ...Struct.omit(row, ["provisioning", "dropletPending"]),
+      dropletId,
+      launchConfig,
+      ...(stopped ? Struct.pick(EMPTY, ["machineRemovedAt"]) : { state: "starting" as const }),
+    });
+    if (stopped) await ctx.scheduler.runAfter(0, records.removeMachine, cleanupTarget(record));
+    return !stopped;
+  },
+});
+
+/** Releases an in-place update lock and restores the previous report secret if old-droplet deletion failed. */
+export const cancelUpdate = internalMutation({
+  args: cancelUpdateArgs.fields,
+  handler: async (ctx, { tag, ...args }) => {
+    const maybeFound = await foundByTag(ctx, tag);
+    if (Option.isNone(maybeFound)) return;
+    const { row, record } = maybeFound.value;
+    const maybeSecretHash = Option.fromUndefinedOr(args.reportSecretHash);
+    const stopped = hasEnded(record.state);
+    await ctx.db.replace(row._id, {
+      ...Struct.omit(row, ["provisioning"]),
+      ...(!stopped && Option.isSome(maybeSecretHash) ? { reportSecretHash: maybeSecretHash.value } : {}),
+    });
+    if (stopped) await ctx.scheduler.runAfter(0, records.removeMachine, cleanupTarget(record));
   },
 });
 
@@ -185,12 +251,15 @@ export const stopProvisioning = internalMutation({
       return;
     const now = Date.now();
     const waiting = record.provisioning && Option.isNone(maybeFailure);
-    const state: State = now >= record.deadline ? "timedOut" : "failed";
+    const cleared = Option.contains(Option.fromUndefinedOr(args.dropletDeleted), true);
+    const hasDropletId = !cleared && Option.isSome(record.maybeDropletId);
+    const state: State = Option.exists(record.maybeDeadline, (deadline) => now >= deadline) ? "timedOut" : "failed";
     await ctx.db.replace(row._id, {
       ...Struct.omit(row, ["provisioning"]),
       ...(waiting ? { provisioning: true } : {}),
+      ...(cleared ? Struct.pick(EMPTY, ["dropletId"]) : {}),
       // A recorded firewall means the creator was cleared to send the droplet POST.
-      ...(Option.isSome(maybeFailure) && Option.isSome(record.maybeFirewallId) && Option.isNone(record.maybeDropletId) ? { dropletPending: true } : {}),
+      ...(Option.isSome(maybeFailure) && Option.isSome(record.maybeFirewallId) && !hasDropletId ? { dropletPending: true } : {}),
       ...(hasEnded(record.state) ? {} : { state, endedAt: now, ...Struct.pick(EMPTY, ["reportSecretHash"]), ...failureField(maybeFailure) }),
     });
     if (!waiting) await ctx.scheduler.runAfter(0, records.removeMachine, cleanupTarget(record));
@@ -290,7 +359,8 @@ export const acceptReport = internalMutation({
     const { row, record } = maybeFound.value;
     // Ending a worker clears its secret, so a report is taken once, and none after the worker ended otherwise.
     if (!Option.exists(record.maybeReportSecretHash, (kept) => sameText(kept, secretHash))) return "refused";
-    if (now > record.deadline + DEADLINE_GRACE_MS) return "refused";
+    if (Option.exists(record.maybeDeadline, (deadline) => now > deadline + DEADLINE_GRACE_MS)) return "refused";
+    if (timedOut && Option.isNone(record.maybeDeadline)) return "refused";
     const state: State = timedOut ? "timedOut" : Option.contains(Option.fromNullOr(args.exitCode), 0) ? "succeeded" : "failed";
     await ctx.db.patch(row._id, {
       state,
@@ -336,9 +406,9 @@ export const removeMachine = internalAction({
     if (record.provisioning || Option.isSome(record.maybeMachineRemovedAt)) return;
     const maybeAsked = Option.fromUndefinedOr(args.connection);
     if ((Option.isSome(maybeAsked) || retry !== 0) && !Equal.equals(record.maybeConnection, maybeAsked)) return;
+    if (!hasEnded(record.state) && !Option.exists(record.maybeDeadline, (deadline) => Date.now() >= deadline)) return;
     if (Option.isSome(record.maybeConnection)) {
       const connection = record.maybeConnection.value;
-      if (!hasEnded(record.state) && Date.now() < record.deadline) return;
       const outcome = await connector.maintainStoredResource(
         ctx,
         {

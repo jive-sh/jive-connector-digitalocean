@@ -666,7 +666,7 @@ describe("a worker past its deadline", () => {
     expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
       name: "records:removeMachine",
       args: [{ tag: record.tag }],
-      scheduledTime: record.deadline + 60_000,
+      scheduledTime: known(record.maybeDeadline) + 60_000,
     });
   });
 
@@ -1139,7 +1139,7 @@ describe("workers bound to a named pool", () => {
       expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
         name: "records:removeMachine",
         args: [{ tag: record.tag, connection: original }],
-        scheduledTime: record.deadline + 60_000,
+        scheduledTime: known(record.maybeDeadline) + 60_000,
       });
       await t.run((ctx) => ctx.db.patch(record._id, { deadline: Date.now() - 120_000 }));
       await action("records:removeMachine", { tag: record.tag });
@@ -1177,7 +1177,7 @@ describe("workers bound to a named pool", () => {
         cloud.writes = [];
         cloud.apiCredentials.clear();
         cloud.dropletQueries = [];
-        vi.advanceTimersByTime(record.deadline + 60_000 - Date.now());
+        vi.advanceTimersByTime(known(record.maybeDeadline) + 60_000 - Date.now());
         await t.finishInProgressScheduledFunctions();
         expect(cloud.writes).toEqual([deletion]);
         expect(isRemoved(first(await workers()))).toBe(false);
@@ -1413,7 +1413,7 @@ describe("workers bound to a named pool", () => {
       if (recovery !== "authorized stop") await allow([]);
       await finishNextJob("records:stopProvisioning");
       await finishNextJob("records:removeMachine");
-      expect(Date.now()).toBeLessThan(starting.deadline);
+      expect(Date.now()).toBeLessThan(known(starting.maybeDeadline));
       expect(cloud.dropletQueries).toEqual([starting.tag]);
       if (stage === "beforeDropletCreate") {
         const pending = first(await workers());
@@ -1463,7 +1463,7 @@ describe("workers bound to a named pool", () => {
           await finishNextJob("records:removeMachine");
           expect(cloud.dropletQueries).toEqual([pending.tag]);
         }
-        expect(Date.now()).toBeLessThan(pending.deadline);
+        expect(Date.now()).toBeLessThan(known(pending.maybeDeadline));
         expect(cloud.writes).toEqual([
           `DELETE /v2/droplets/${droplet.id}`,
           `DELETE /v2/firewalls/${known(pending.maybeFirewallId)}`,
@@ -1542,7 +1542,7 @@ describe("workers bound to a named pool", () => {
       cloud.writes = [];
       for (let attempt = 0; attempt < 4; attempt++) {
         await finishNextJob("records:removeMachine");
-        expect(Date.now()).toBeLessThan(record.deadline);
+        expect(Date.now()).toBeLessThan(known(record.maybeDeadline));
         expect(cloud.writes).toEqual([]);
         expect(first(cloud.firewalls).id).toBe(known(record.maybeFirewallId));
         expect(cloud.tags).toEqual([record.tag]);
@@ -1550,7 +1550,7 @@ describe("workers bound to a named pool", () => {
       }
       expect(cloud.dropletQueries).toEqual(Array(4).fill(record.tag));
       await finishNextJob("records:removeMachine");
-      expect(Date.now()).toBeGreaterThanOrEqual(record.deadline + 60_000);
+      expect(Date.now()).toBeGreaterThanOrEqual(known(record.maybeDeadline) + 60_000);
       expect(cloud.dropletQueries).toEqual(Array(5).fill(record.tag));
       expect(cloud.firewalls).toEqual([]);
       expect(cloud.tags).toEqual([]);
@@ -2407,5 +2407,271 @@ describe("the account's status", () => {
     cloud.maybeEveryCall = Option.some(answer);
     expect(await create()).toMatchObject({ status: "refused" });
     expect(await status()).toEqual({ _tag: "Connected" });
+  });
+});
+
+describe("persistent workers and in-place updates", () => {
+  const ADMINISTER_WORKERS = { resourceType: "worker", instance: "*", permission: "administer" };
+  const PERSISTENT_SPEC = Struct.omit(SPEC, ["timeoutSeconds"]);
+  const createPersistent = (spec: Args = {}, caller = WORKFLOW) => action("workers:create", { connection, caller, spec: { ...PERSISTENT_SPEC, ...spec } });
+  const update = (id: string, changes: Args, caller = WORKFLOW) => action("workers:update", { connection, caller, id, changes });
+
+  test("omitting timeoutSeconds starts a persistent droplet with no deadline, no scheduled timeout removal, and keeps it alive across sweeps", async () => {
+    await allow([RUN]);
+    const answer = await createPersistent({ name: "warm-1", environment: { SECRET_TOKEN: "top-secret-value" } });
+    expect(answer).toMatchObject({
+      status: "ready",
+      resource: { id: "decomp/warm-1", image: SPEC.image, state: "starting", machines: 1, ...wire('{"exitCode":null,"output":null}') },
+    });
+    const record = first(await workers());
+    expect(record.maybeDeadline).toEqual(Option.none());
+    const droplet = first(cloud.droplets);
+    expect(droplet.userData).not.toContain("DEADLINE=");
+    expect(droplet.userData).not.toContain("timeout ");
+    expect(droplet.userData).toContain(`docker pull '${SPEC.image}'`);
+    expect(droplet.userData).toContain("docker run '--rm' '--name' 'jive-task'");
+
+    // Environment is stored sealed in the workers table, never in plaintext.
+    const rawRows = JSON.stringify(await t.run((ctx) => ctx.db.query("workers").withIndex("by_creation_time").take(256)));
+    expect(rawRows).not.toContain("top-secret-value");
+
+    // No deadline removal job is scheduled.
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256));
+    expect(scheduled.filter(({ name }) => name === "records:removeMachine")).toEqual([]);
+
+    // Sweeps and early removeMachine calls leave the persistent worker alive.
+    await get("decomp/warm-1");
+    expect(cloud.droplets).toHaveLength(1);
+    cloud.requests = 0;
+    await action("records:removeMachine", { tag: record.tag });
+    expect(cloud.droplets).toHaveLength(1);
+
+    // A persistent worker refuses a timedOut report, still accepts a normal exit report, or can be removed explicitly.
+    const body = reportOf(droplet);
+    expect(await report(body, { ...DONE, timedOut: true })).toEqual({ status: "refused" });
+    expect(cloud.droplets).toHaveLength(1);
+    expect(await action("workers:remove", { connection, caller: WORKFLOW, id: "decomp/warm-1" })).toEqual({ status: "removed" });
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(cloud.tags).toEqual([]);
+  });
+
+  test("a persistent worker accepts a normal exit report and cleans up its machine", async () => {
+    await allow([RUN]);
+    await createPersistent({ name: "warm-exit" });
+    const body = reportOf(first(cloud.droplets));
+    expect(await report(body, { ...DONE, output: "clean shutdown\n" })).toEqual({ status: "accepted" });
+    await t.finishAllScheduledFunctions(() => {});
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(await get("decomp/warm-exit")).toMatchObject({
+      status: "found",
+      resource: { id: "decomp/warm-exit", image: SPEC.image, state: "succeeded", exitCode: 0, output: "clean shutdown\n", machines: 0 },
+    });
+  });
+
+  test("a persistent bound worker mounts read-only and read-write filesystems without scheduling a deadline", async () => {
+    const readShare = { ...share, id: "nfs-ro", name: "jive-decomp-sources", mountPath: "/123456/sources" };
+    cloud.shares.push(readShare, { ...share });
+    await allow([
+      { resourceType: "worker", instance: "decomp", permission: "run" },
+      { resourceType: "filesystem", instance: "decomp/sources", permission: "mount", immutableId: readShare.id },
+      { resourceType: "filesystem", instance: "decomp/compiler-cache", permission: "mount", immutableId: share.id },
+    ]);
+    const spec = {
+      ...PERSISTENT_SPEC,
+      name: "warm-mounted",
+      filesystems: [
+        { filesystem: "decomp/sources", path: "/src", readOnly: true },
+        { filesystem: "decomp/compiler-cache", path: "/cache" },
+      ],
+    };
+    expect(await action("workers:createBound", { connection, caller: WORKFLOW, id: "decomp", spec })).toMatchObject({
+      status: "ready",
+      resource: { id: "decomp/warm-mounted", image: SPEC.image, state: "starting", machines: 1 },
+    });
+    const droplet = first(cloud.droplets);
+    expect(droplet.userData).not.toContain("DEADLINE=");
+    expect(droplet.userData).toContain("o=addr=10.10.0.5,nfsvers=4.1,ro");
+    expect(droplet.userData).toContain("target=/src,readonly,volume-nocopy");
+    expect(droplet.userData).toContain("o=addr=10.10.0.5,nfsvers=4.1,rw");
+    expect(droplet.userData).toContain("target=/cache'");
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256));
+    expect(scheduled.filter(({ name }) => name === "records:removeMachine")).toEqual([]);
+    expect(await action("workers:removeBound", { connection, caller: WORKFLOW, id: "decomp", worker: "decomp/warm-mounted" })).toEqual({ status: "removed" });
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+  });
+
+  test("update rolls a persistent worker's image in place, rotates its report secret, preserves sealed environment and mounts, and updates twice", async () => {
+    const readShare = { ...share, id: "nfs-ro", name: "jive-decomp-sources", mountPath: "/123456/sources" };
+    cloud.shares.push(readShare, { ...share });
+    await allow([RUN, ADMINISTER_WORKERS, { resourceType: "filesystem", instance: "decomp/sources", permission: "mount" }, MOUNT]);
+    await createPersistent({
+      name: "warm-1",
+      command: ["serve", "--port", "8080"],
+      environment: { WORKER_SECRET: "keep-me-sealed" },
+      filesystems: [
+        { filesystem: "decomp/sources", path: "/src", readOnly: true },
+        { filesystem: "decomp/compiler-cache", path: "/cache" },
+      ],
+    });
+    const originalDroplet = first(cloud.droplets);
+    const originalFirewall = first(cloud.firewalls);
+    const originalReport = reportOf(originalDroplet);
+
+    const nextImage = "ghcr.io/open-empires/gate-compile:2.0.0";
+    cloud.writes = [];
+    const updated = await update("decomp/warm-1", { image: nextImage });
+    expect(updated).toMatchObject({
+      status: "ready",
+      resource: { id: "decomp/warm-1", image: nextImage, state: "starting", machines: 1 },
+    });
+    expect(cloud.droplets).toHaveLength(1);
+    const replacement = first(cloud.droplets);
+    expect(replacement.id).not.toBe(originalDroplet.id);
+    expect(replacement.name).toBe(originalDroplet.name);
+    expect(replacement.region).toBe(originalDroplet.region);
+    expect(replacement.size).toBe(originalDroplet.size);
+    expect(replacement.tags).toEqual(originalDroplet.tags);
+    expect(cloud.firewalls).toEqual([originalFirewall]);
+    expect(cloud.writes).toEqual([`DELETE /v2/droplets/${originalDroplet.id}`, "POST /v2/droplets"]);
+    expect(replacement.userData).toContain(`docker pull '${nextImage}'`);
+    expect(replacement.userData).toContain("'serve' '--port' '8080'");
+    expect(replacement.userData).toContain(btoa("WORKER_SECRET=keep-me-sealed"));
+    expect(replacement.userData).toContain("target=/src,readonly,volume-nocopy");
+    expect(replacement.userData).toContain("target=/cache'");
+    expect(replacement.userData).not.toContain("DEADLINE=");
+
+    // Old droplet's secret is invalidated; replacement droplet's secret is active.
+    expect(await report(originalReport)).toEqual({ status: "refused" });
+    expect(cloud.droplets).toHaveLength(1);
+
+    // No-op update with the same image makes zero DigitalOcean writes.
+    cloud.writes = [];
+    expect(await update("decomp/warm-1", { image: nextImage })).toMatchObject({ status: "ready", resource: { image: nextImage } });
+    expect(cloud.writes).toEqual([]);
+
+    // Second update changes image, command, and environment together.
+    const thirdImage = "ghcr.io/open-empires/gate-compile:3.0.0";
+    expect(await update("decomp/warm-1", { image: thirdImage, command: ["serve", "--v3"], environment: { MODE: "v3" } })).toMatchObject({
+      status: "ready",
+      resource: { id: "decomp/warm-1", image: thirdImage, state: "starting", machines: 1 },
+    });
+    const thirdDroplet = first(cloud.droplets);
+    expect(thirdDroplet.userData).toContain(`docker pull '${thirdImage}'`);
+    expect(thirdDroplet.userData).toContain("'serve' '--v3'");
+    expect(thirdDroplet.userData).toContain(btoa("MODE=v3"));
+    expect(thirdDroplet.userData).not.toContain(btoa("WORKER_SECRET=keep-me-sealed"));
+
+    // New droplet's report works and cleans up the machine.
+    expect(await report(reportOf(thirdDroplet), { ...DONE, output: "v3 done\n" })).toEqual({ status: "accepted" });
+    await t.finishAllScheduledFunctions(() => {});
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(await get("decomp/warm-1")).toMatchObject({
+      status: "found",
+      resource: { image: thirdImage, state: "succeeded", output: "v3 done\n", machines: 0 },
+    });
+  });
+
+  test("update requires administer permission, refuses unsafe changes, enforces mount grants, and keeps bounded deadlines", async () => {
+    cloud.shares.push({ ...share });
+    await allow([RUN, MOUNT]);
+    await create({
+      name: "timed-1",
+      timeoutSeconds: 600,
+      filesystems: [{ filesystem: "decomp/compiler-cache", path: "/cache" }],
+    });
+    const originalDroplet = first(cloud.droplets);
+
+    // Caller with only `run` cannot update.
+    cloud.writes = [];
+    expect(await update("decomp/timed-1", { image: "ghcr.io/open-empires/gate-compile:2.0.0" })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+
+    // Grant administer, but unsafe image / env are refused before touching DigitalOcean.
+    await allow([RUN, ADMINISTER_WORKERS, MOUNT]);
+    expect(await update("decomp/timed-1", { image: "--privileged" })).toMatchObject({ status: "refused" });
+    expect(await update("decomp/timed-1", { environment: { BAD: "line1\nline2" } })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+    expect(first(cloud.droplets).id).toBe(originalDroplet.id);
+
+    // Revoking the filesystem mount grant blocks update before touching DigitalOcean.
+    await allow([RUN, ADMINISTER_WORKERS]);
+    expect(await update("decomp/timed-1", { image: "ghcr.io/open-empires/gate-compile:2.0.0" })).toMatchObject({ status: "refused" });
+    expect(cloud.writes).toEqual([]);
+
+    // Re-granting mount allows updating a bounded worker while keeping its original deadline unchanged.
+    await allow([RUN, ADMINISTER_WORKERS, MOUNT]);
+    const beforeDeadline = known(first(await workers()).maybeDeadline);
+    expect(await update("decomp/timed-1", { image: "ghcr.io/open-empires/gate-compile:2.0.0" })).toMatchObject({
+      status: "ready",
+      resource: { id: "decomp/timed-1", image: "ghcr.io/open-empires/gate-compile:2.0.0" },
+    });
+    expect(known(first(await workers()).maybeDeadline)).toBe(beforeDeadline);
+    expect(first(cloud.droplets).userData).toContain(`DEADLINE=${Math.floor(beforeDeadline / 1000)}`);
+
+    // Ended workers cannot be updated.
+    await action("workers:remove", { connection, caller: WORKFLOW, id: "decomp/timed-1" });
+    expect(await update("decomp/timed-1", { image: "ghcr.io/open-empires/gate-compile:3.0.0" })).toMatchObject({ status: "refused" });
+  });
+
+  test("update restores secret if old droplet deletion fails, and cleans up firewall and tag if replacement creation fails", async () => {
+    await allow([RUN, ADMINISTER_WORKERS]);
+    await createPersistent({ name: "warm-fail" });
+    const originalDroplet = first(cloud.droplets);
+    const originalReport = reportOf(originalDroplet);
+
+    // Failure during DELETE leaves the worker intact and able to report.
+    cloud.maybeFailing = Option.some(`DELETE /v2/droplets/${originalDroplet.id}`);
+    expect(await update("decomp/warm-fail", { image: "ghcr.io/open-empires/gate-compile:2.0.0" })).toMatchObject({ status: "refused" });
+    cloud.maybeFailing = Option.none();
+    expect(cloud.droplets.map(({ id }) => id)).toEqual([originalDroplet.id]);
+    expect(first(await workers()).provisioning).toBe(false);
+
+    // Failure during replacement POST removes the firewall and tag so no cloud resources leak.
+    cloud.maybeFailing = Option.some("POST /v2/droplets");
+    expect(await update("decomp/warm-fail", { image: "ghcr.io/open-empires/gate-compile:2.0.0" })).toMatchObject({ status: "refused" });
+    cloud.maybeFailing = Option.none();
+    expect(cloud.droplets).toEqual([]);
+    expect(cloud.firewalls).toEqual([]);
+    expect(cloud.tags).toEqual([]);
+    expect(isRemoved(first(await workers()))).toBe(true);
+    expect(await report(originalReport)).toEqual({ status: "refused" });
+  });
+
+  test("update refuses pre-0.6.0 workers without saved launch configuration and preserves cross-team isolation", async () => {
+    await allow([RUN, ADMINISTER_WORKERS]);
+    await createPersistent({ name: "legacy-warm" });
+    const record = first(await workers());
+    await t.run(async (ctx) => {
+      const { _id, _creationTime, ...row } = first(await ctx.db.query("workers").withIndex("by_creation_time").take(256));
+      await ctx.db.replace(_id, Struct.omit(row, ["launchConfig"]));
+    });
+    expect(await update("decomp/legacy-warm", { image: "ghcr.io/open-empires/gate-compile:2.0.0" })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("cannot be updated in place"),
+    });
+    expect(first(cloud.droplets).id).toBe(known(record.maybeDropletId));
+
+    // Another team's connection cannot update this team's worker.
+    const otherTeam = connectedAs(
+      await action("connection:connect", {
+        organization: ORGANIZATION,
+        reach: ["decomp"],
+        blob: consent({ code: OTHER_CODE }),
+        requested: OFFERED_TYPES,
+      }),
+    );
+    await mutation("connection:allow", { connection: otherTeam, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: [ADMINISTER_WORKERS] });
+    expect(
+      await action("workers:update", {
+        connection: otherTeam,
+        caller: WORKFLOW,
+        id: "decomp/legacy-warm",
+        changes: { image: "ghcr.io/open-empires/gate-compile:2.0.0" },
+      }),
+    ).toMatchObject({ status: "refused" });
   });
 });

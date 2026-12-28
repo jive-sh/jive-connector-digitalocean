@@ -7,9 +7,11 @@ It is a Convex component, `computeDigitalocean`, that implements the compute pro
 [jive-resource-provider-compute](https://github.com/jive-sh/jive-resource-provider-compute)), which has two resource
 types:
 
-- **worker**: one task, run once from its container image on a droplet of its own. The droplet sits behind a Cloud
-  Firewall, and Docker narrows the container further to the network its step's kind allows. A worker reports its
-  result once. The connector schedules cleanup on report and at the deadline, and cleans up failed starts.
+- **worker**: a container image run on a droplet of its own, either persistently until removed (when `timeoutSeconds`
+  is omitted) or as a bounded one-shot task (when `timeoutSeconds` is set). The droplet sits behind a Cloud Firewall,
+  and Docker narrows the container further to the network policy its spec allows. `workers:update` rolls an active
+  worker to a new `image`, `command` or `environment` in place. When the container exits, it reports its result once,
+  and the connector cleans up the droplet and firewall.
 - **filesystem**: a DigitalOcean network file share that the workers running at the same time mount.
 
 ## Install it in a Convex app
@@ -175,35 +177,46 @@ the pool and a `mount` grant pinned to the returned share ID.
 ## A worker's life
 
 1. `workers:create` checks the spec first. It needs the image reference, environment names and values an env file can
-   carry, a timeout of 1 second to 24 hours, a network policy of addresses (never domains), and for each filesystem a
-   `mount` grant and a ready share. These checks run before provisioning.
-2. It writes the worker's record: its tag (`jive-worker-<random>`), its creator, its deadline and the sha256 of a
-   one-time report secret. Only the hash is kept. The record also schedules the worker's removal for 60 seconds past
-   its deadline.
+   carry, an optional timeout of 1 second to 24 hours (omit `timeoutSeconds` for a persistent warm VM with no deadline),
+   a network policy of addresses (never domains), and for each filesystem a `mount` grant and a ready share. These
+   checks run before provisioning.
+2. It seals the worker's environment with `CONNECTION_KEY` (so environment values are never stored in plaintext) and
+   writes the worker's record: its tag (`jive-worker-<random>`), its creator, its saved launch config, its optional
+   deadline and the sha256 of a one-time report secret. Only the hash is kept. When `timeoutSeconds` is set, the record
+   schedules the worker's removal for 60 seconds past its deadline; when omitted, no deadline removal is scheduled.
 3. It creates a Cloud Firewall bound to the worker's tag, so the droplet is covered from its first boot. Nothing comes
    in. Out go HTTPS and DNS for the host (to pull the image and report), NFS (TCP 2049) to each mounted share's
-   host, and what the step's kind allows.
+   host, and what the network policy allows.
 4. It creates the droplet, in the cheapest size with the CPUs and memory asked for. The droplet goes in the filesystems'
    region and VPC, or the connection's region, and carries `jive-worker`, the organization's tag and its own tag.
-5. The droplet's boot script (`src/component/bootScript.ts`) does four things. It pulls the image, and mounts each
-   share as a Docker NFS volume. It sets the container's network: `--network none` for kind `none`; for `addresses`, a
-   bridge of its own whose forwarded traffic the host's DOCKER-USER chain drops except to those blocks and ports; for
-   `internet`, Docker's default. It then runs the task once, under `timeout` at the deadline.
-6. When the container exits, the droplet posts its exit code and the last 64 KiB of its output to `WORKER_REPORT_URL`
-   with its secret. `reports:report` takes it once, before the deadline, and only with that worker's secret. The output
-   is stored as a file, and the connector schedules removal as soon as provisioning finishes.
-7. `workers:get` answers the worker's state, exit code and output, before and after its machine is gone, and `machines`:
-   how many droplets DigitalOcean shows carrying the worker's own tag at that moment (0.4.0), 0 once its machine is gone.
+5. The droplet's boot script (`src/component/bootScript.ts`) pulls the image, mounts each share as a Docker NFS volume
+   with its requested read-only or read-write mode, sets the container's network (`--network none` for `none`; a bridge
+   whose forwarded traffic `DOCKER-USER` drops except allowed blocks/ports for `addresses`; Docker's default for
+   `internet`), and runs the container—persistently when `timeoutSeconds` is omitted, or under `timeout` at the deadline
+   when set.
+6. `workers:update` (requiring `administer` on the worker ID) rolls an active worker to a new `image`, `command` or
+   `environment` in place. It validates the new container config, re-checks `mount` grants and pinned share IDs for any
+   mounted filesystems, rotates the one-time report secret (invalidating the old droplet's secret), replaces the droplet
+   behind the same Cloud Firewall and worker tag, and preserves the worker's ID, pool, region, size, network policy,
+   mounts and any existing deadline.
+7. When the container exits, the droplet posts its exit code and the last 64 KiB of its output to `WORKER_REPORT_URL`
+   with its secret. `reports:report` takes it once (before the deadline when one was set), and only with that worker's
+   current secret. The output is stored as a file, and the connector schedules removal as soon as provisioning finishes.
+8. `workers:get` answers the worker's state, current `image`, exit code and output, before and after its machine is
+   gone, and `machines`: how many droplets DigitalOcean shows carrying the worker's own tag at that moment, 0 once its
+   machine is gone.
 
 A container never runs privileged. The only Docker flags it gets are the ones this connector writes, each with only
 the values it writes (`ALLOWED_FLAGS`). Anything else, such as `--privileged`, `--cap-add`, `--device`, `--pid host`,
-`--network host` or a bind mount, is refused before the droplet is made. The task's command comes after the image,
-where Docker reads nothing of it.
+`--network host` or a bind mount, is refused before the droplet is made or updated. The task's command comes after the
+image, where Docker reads nothing of it.
 
 ### Cleanup
 
-An accepted report triggers removal once provisioning finishes. A second removal is scheduled at creation for 60 seconds after
-the deadline. If startup fails, the connector tries to remove the resources it already created.
+An accepted report triggers removal once provisioning finishes. For timed workers (`timeoutSeconds` set), a second
+removal is scheduled at creation for 60 seconds after the deadline; persistent workers (`timeoutSeconds` omitted) have
+no scheduled deadline removal and are never expired by sweeps—they run until their container exits or `workers:remove`
+/ `workers:removeBound` is called. If startup fails, the connector tries to remove the resources it already created.
 
 If removal overlaps a bound start, the connector records the stop and returns `refused` with a message that
 removal is queued. It waits for the in-flight creation request before confirming removal. Recording the firewall

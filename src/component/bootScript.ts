@@ -21,8 +21,8 @@ export interface BootScriptInput {
   readonly environment: Readonly<Record<string, string>>;
   readonly filesystems: ReadonlyArray<MountedFilesystem>;
   readonly network: NetworkPolicy;
-  /** Milliseconds since the epoch: past it the container is killed and the worker reported timed out. */
-  readonly deadline: number;
+  /** Milliseconds since the epoch: past it the container is killed and the worker reported timed out. None for persistent workers. */
+  readonly maybeDeadline: Option.Option<number>;
   readonly reportUrl: string;
   readonly reportSecret: string;
 }
@@ -129,9 +129,10 @@ export function dockerRun(input: BootScriptInput): { readonly flags: ReadonlyArr
 }
 
 /**
- * The droplet's user data: a script that pulls the image, mounts the filesystems, runs the task once with its network
- * narrowed to its kind, and posts its exit code and the end of its output to the report address with the worker's
- * one-time secret. It never runs the container privileged: the run arguments are checked before anything is written.
+ * The droplet's user data: a script that pulls the image, mounts the filesystems, runs the container with its network
+ * narrowed to its kind (persistently when `maybeDeadline` is none, or bounded under `timeout` when set), and posts its
+ * exit code and the end of its output to the report address with the worker's one-time secret. It never runs the
+ * container privileged: the run arguments are checked before anything is written.
  */
 export function bootScript(input: BootScriptInput): string {
   const maybeContainerRefusal = refusalOfContainer(input);
@@ -142,20 +143,41 @@ export function bootScript(input: BootScriptInput): string {
   const environment = Object.entries(input.environment)
     .map(([name, value]) => `${name}=${value}`)
     .join("\n");
-  const deadlineSeconds = Math.floor(input.deadline / 1000);
+  const maybeDeadlineSeconds = Option.map(input.maybeDeadline, (deadline) => Math.floor(deadline / 1000));
   const filesystemLines = input.filesystems.map(
     (filesystem, index) =>
       `docker volume create --driver local --opt type=nfs4 --opt ${shellQuote(`o=addr=${filesystem.host},nfsvers=4.1,${filesystem.readOnly ? "ro" : "rw"}`)} --opt ${shellQuote(`device=:${filesystem.exportPath}`)} jive-volume-${index} > /dev/null || fail 'a filesystem could not be mounted'`,
   );
+  const dockerRunArgs = [...run.flags, run.image, ...run.command].map(shellQuote).join(" ");
+  const pullLines = Option.match(maybeDeadlineSeconds, {
+    onNone: () => [`docker pull ${shellQuote(input.image)} >> "$LOG" 2>&1 || fail 'the image could not be pulled'`],
+    onSome: () => [
+      `remaining=$((DEADLINE - $(date +%s)))`,
+      '[ "$remaining" -gt 0 ] || { echo \'jive: the deadline passed before the task started\' >> "$LOG"; report null true; exit 0; }',
+      `timeout "$remaining" docker pull ${shellQuote(input.image)} >> "$LOG" 2>&1 || fail 'the image could not be pulled'`,
+    ],
+  });
+  const runLines = Option.match(maybeDeadlineSeconds, {
+    onNone: () => [`docker run ${dockerRunArgs} >> "$LOG" 2>&1`, "code=$?", 'report "$code" false'],
+    onSome: () => [
+      `remaining=$((DEADLINE - $(date +%s)))`,
+      '[ "$remaining" -gt 0 ] || { echo \'jive: the deadline passed while the task was being set up\' >> "$LOG"; report null true; exit 0; }',
+      `timeout --kill-after=10 "$remaining" docker run ${dockerRunArgs} >> "$LOG" 2>&1`,
+      "code=$?",
+      'if [ "$code" -eq 124 ] || [ "$code" -eq 137 ] && [ "$(date +%s)" -ge "$DEADLINE" ]; then docker rm -f jive-task > /dev/null 2>&1; report null true; else report "$code" false; fi',
+    ],
+  });
   const script = [
     "#!/bin/bash",
-    "# Written by jive-connector-digitalocean: runs one task, reports it, and the connector then removes this droplet.",
+    Option.isSome(maybeDeadlineSeconds)
+      ? "# Written by jive-connector-digitalocean: runs one task, reports it, and the connector then removes this droplet."
+      : "# Written by jive-connector-digitalocean: runs the container persistently until it exits or the worker is removed.",
     "set -u",
     "mkdir -p /run/jive && chmod 700 /run/jive",
     `WORKER=${shellQuote(input.workerId)}`,
     `REPORT_URL=${shellQuote(input.reportUrl)}`,
     `echo ${shellQuote(input.reportSecret)} > /run/jive/secret`,
-    `DEADLINE=${deadlineSeconds}`,
+    ...Option.match(maybeDeadlineSeconds, { onNone: () => [], onSome: (seconds) => [`DEADLINE=${seconds}`] }),
     "LOG=/run/jive/task.log",
     ': > "$LOG"',
     "report() {",
@@ -168,16 +190,10 @@ export function bootScript(input: BootScriptInput): string {
     'fail() { echo "jive: $1" >> "$LOG"; report null false; exit 1; }',
     "command -v docker > /dev/null || fail 'this machine has no docker'",
     `echo ${shellQuote(base64(environment))} | base64 -d > /run/jive/task.env && chmod 600 /run/jive/task.env`,
-    `remaining=$((DEADLINE - $(date +%s)))`,
-    '[ "$remaining" -gt 0 ] || { echo \'jive: the deadline passed before the task started\' >> "$LOG"; report null true; exit 0; }',
-    `timeout "$remaining" docker pull ${shellQuote(input.image)} >> "$LOG" 2>&1 || fail 'the image could not be pulled'`,
+    ...pullLines,
     ...filesystemLines,
     ...dockerNetwork(input.network).setup.map((line) => `${line} || fail 'the network could not be set up'`),
-    `remaining=$((DEADLINE - $(date +%s)))`,
-    '[ "$remaining" -gt 0 ] || { echo \'jive: the deadline passed while the task was being set up\' >> "$LOG"; report null true; exit 0; }',
-    `timeout --kill-after=10 "$remaining" docker run ${[...run.flags, run.image, ...run.command].map(shellQuote).join(" ")} >> "$LOG" 2>&1`,
-    "code=$?",
-    'if [ "$code" -eq 124 ] || [ "$code" -eq 137 ] && [ "$(date +%s)" -ge "$DEADLINE" ]; then docker rm -f jive-task > /dev/null 2>&1; report null true; else report "$code" false; fi',
+    ...runLines,
     "",
   ].join("\n");
   if (new TextEncoder().encode(script).length > USER_DATA_LIMIT)

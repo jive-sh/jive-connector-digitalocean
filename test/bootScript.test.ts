@@ -11,10 +11,11 @@ const INPUT: BootScriptInput = {
   environment: { STEP: "compile" },
   filesystems: [],
   network: { kind: "none" },
-  deadline: Date.parse("2026-12-02T08:00:00Z"),
+  maybeDeadline: Option.some(Date.parse("2026-12-02T08:00:00Z")),
   reportUrl: "https://acme.convex.site/jive/worker-report",
   reportSecret: "a".repeat(64),
 };
+const PERSISTENT_INPUT: BootScriptInput = { ...INPUT, maybeDeadline: Option.none() };
 const MOUNT = { host: "h", exportPath: "/e", containerPath: "/cache", readOnly: false };
 
 describe("the container is never privileged", () => {
@@ -90,14 +91,16 @@ describe("the boot script", () => {
     expect(script).toContain("'--mount' 'type=volume,source=jive-volume-2,target=/out'");
   });
 
-  test("is a script bash reads, for each kind of network", async () => {
-    for (const network of [
-      { kind: "none" },
-      { kind: "internet" },
-      { kind: "addresses", addresses: ["10.0.0.0/8"], ports: [443] },
-    ] satisfies Array<NetworkPolicy>) {
-      const checked = Bun.spawnSync(["bash", "-n"], { stdin: new TextEncoder().encode(bootScript({ ...INPUT, network })) });
-      expect(checked.exitCode).toBe(0);
+  test("is a script bash reads, for each kind of network, both persistent and timed", async () => {
+    for (const base of [INPUT, PERSISTENT_INPUT]) {
+      for (const network of [
+        { kind: "none" },
+        { kind: "internet" },
+        { kind: "addresses", addresses: ["10.0.0.0/8"], ports: [443] },
+      ] satisfies Array<NetworkPolicy>) {
+        const checked = Bun.spawnSync(["bash", "-n"], { stdin: new TextEncoder().encode(bootScript({ ...base, network })) });
+        expect(checked.exitCode).toBe(0);
+      }
     }
   });
 
@@ -108,12 +111,32 @@ describe("the boot script", () => {
     }
   });
 
-  test("reports with the worker's tag and its secret, and stops the task at the deadline", () => {
+  test("reports with the worker's tag and its secret, and stops a timed task at its deadline", () => {
     const script = bootScript(INPUT);
     expect(script).toContain("WORKER='jive-worker-abc'");
-    expect(script).toContain(`DEADLINE=${Math.floor(INPUT.deadline / 1000)}`);
+    expect(script).toContain(`DEADLINE=${Math.floor(Option.getOrThrow(INPUT.maybeDeadline) / 1000)}`);
     expect(script).toContain("REPORT_URL='https://acme.convex.site/jive/worker-report'");
     expect(script).toMatch(/timeout --kill-after=10 "\$remaining" docker run/);
+  });
+
+  test("omits DEADLINE and timeout wrappers for persistent workers while keeping mounts and network isolation", () => {
+    const script = bootScript({
+      ...PERSISTENT_INPUT,
+      filesystems: [
+        { host: "10.1.0.2", exportPath: "/team/src", containerPath: "/src", readOnly: true },
+        { host: "10.1.0.3", exportPath: "/team/cache", containerPath: "/cache", readOnly: false },
+      ],
+    });
+    expect(script).toContain("WORKER='jive-worker-abc'");
+    expect(script).not.toContain("DEADLINE=");
+    expect(script).not.toContain("timeout ");
+    expect(script).toContain("docker pull 'ghcr.io/open-empires/gate-compile:1.0.0'");
+    expect(script).toContain("docker run '--rm' '--name' 'jive-task'");
+    expect(script).toContain("--opt 'o=addr=10.1.0.2,nfsvers=4.1,ro' --opt 'device=:/team/src' jive-volume-0 ");
+    expect(script).toContain("--opt 'o=addr=10.1.0.3,nfsvers=4.1,rw' --opt 'device=:/team/cache' jive-volume-1 ");
+    expect(script).toContain("'--mount' 'type=volume,source=jive-volume-0,target=/src,readonly,volume-nocopy'");
+    expect(script).toContain("'--mount' 'type=volume,source=jive-volume-1,target=/cache'");
+    expect(script).toContain('report "$code" false');
   });
 
   test("refuses user data DigitalOcean wouldn't take", () => {

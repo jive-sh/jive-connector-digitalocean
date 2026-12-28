@@ -53,10 +53,14 @@ export const migrateFilesystems = mutation({
     /** None for a connection older than 0.10, which selects every type without saying so. */
     const maybeResources = Option.fromUndefinedOr(row.resources);
 
+    const MIGRATION_LIMIT = 4096;
     const grants = await ctx.db
       .query("grants")
       .withIndex("by_connection_and_holder", (q) => q.eq("connection", row._id))
-      .collect();
+      .take(MIGRATION_LIMIT);
+    if (grants.length === MIGRATION_LIMIT) {
+      throw new Error("This connection has too many grants to migrate in a single transaction.");
+    }
     const legacy = grants.filter((grant) => grant.resourceType === "volume");
     const selecting = (resourceType: string) =>
       Option.match(maybeResources, {

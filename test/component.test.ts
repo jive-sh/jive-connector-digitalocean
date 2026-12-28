@@ -106,7 +106,8 @@ const allow = (grants: ReadonlyArray<Record<string, string>>, holder = WORKFLOW.
 const create = (spec: Args = {}, caller = WORKFLOW) => action("workers:create", { connection, caller, spec: { ...SPEC, ...spec } });
 const get = (id = "decomp/run-1", caller = WORKFLOW) => action("workers:get", { connection, caller, id });
 /** Every worker's row as the component reads it, by the order it was made in. */
-const workers = async () => (await t.run((ctx) => ctx.db.query("workers").collect())).map((row) => ({ _id: row._id, ...workerRecordOf(row) }));
+const workers = async () =>
+  (await t.run((ctx) => ctx.db.query("workers").withIndex("by_creation_time").take(256))).map((row) => ({ _id: row._id, ...workerRecordOf(row) }));
 /** What a worker's droplet would post, read off the user data the fake was given. */
 const reportOf = (droplet: { userData: string }) => ({
   worker: at(known(Option.fromNullOr(/^WORKER='([^']+)'$/m.exec(droplet.userData))), 1),
@@ -148,7 +149,7 @@ describe("connecting", () => {
       status: "connected",
       account: { id: "team-uuid", name: "DigitalOcean team Acme" },
     });
-    const stored = JSON.stringify(await t.run((ctx) => ctx.db.query("connections").collect()));
+    const stored = JSON.stringify(await t.run((ctx) => ctx.db.query("connections").withIndex("by_creation_time").take(256)));
     expect(stored).not.toContain(ACCESS_TOKEN);
     expect(stored).not.toContain(REFRESH_TOKEN);
   });
@@ -314,7 +315,7 @@ describe("a connection 0.2.0 sealed, whose credential has no team id", () => {
   };
   const legacyCaller = { holder: WORKFLOW.holder, organization: LEGACY_ORGANIZATION };
   const sealedBlob = async (id: string) => {
-    const row = the(await t.run((ctx) => ctx.db.query("connections").collect()), ({ _id }) => _id === id);
+    const row = the(await t.run((ctx) => ctx.db.query("connections").withIndex("by_creation_time").take(256)), ({ _id }) => _id === id);
     const opened = await openCredential(Option.fromUndefinedOr(process.env["CONNECTION_KEY"]), row, binding);
     if (typeof opened === "string") throw new Error(opened);
     return { row, credential: wire(opened.plaintext) };
@@ -595,7 +596,7 @@ describe("a worker's report", () => {
     expect(await report({ worker: own.worker, secret: "0".repeat(64) })).toEqual({ status: "refused" });
     expect(await report({ worker: own.worker, secret: second.secret })).toEqual({ status: "refused" });
     expect(await report({ worker: "jive-worker-unknown", secret: own.secret })).toEqual({ status: "refused" });
-    expect(await t.run((ctx) => ctx.db.system.query("_storage").collect())).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.system.query("_storage").withIndex("by_creation_time").take(256))).toEqual([]);
     expect(cloud.droplets).toHaveLength(2);
     expect(await get()).toMatchObject({ resource: { state: "starting" } });
   });
@@ -631,7 +632,8 @@ describe("a worker's report", () => {
     await create();
     const body = reportOf(first(cloud.droplets));
     await t.run(async (ctx) => {
-      for (const record of await ctx.db.query("workers").collect()) await ctx.db.patch(record._id, { deadline: Date.now() - 120_000 });
+      for (const record of await ctx.db.query("workers").withIndex("by_creation_time").take(256))
+        await ctx.db.patch(record._id, { deadline: Date.now() - 120_000 });
     });
     expect(await report(body)).toEqual({ status: "refused" });
   });
@@ -660,7 +662,7 @@ describe("a worker past its deadline", () => {
     await allow([RUN]);
     await create({ timeoutSeconds: 600 });
     const record = first(await workers());
-    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256));
     expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
       name: "records:removeMachine",
       args: [{ tag: record.tag }],
@@ -798,14 +800,14 @@ describe("a worker's record", () => {
   const stored = async (change: (row: Row) => Row) => {
     await insert();
     await t.run(async (ctx) => {
-      const { _id, _creationTime, ...row } = first(await ctx.db.query("workers").collect());
+      const { _id, _creationTime, ...row } = first(await ctx.db.query("workers").withIndex("by_creation_time").take(256));
       await ctx.db.replace(_id, change({ ...row, dropletId: 7, firewallId: "fw-7" }));
     });
     return async () => first(await workers());
   };
   const settled = (row: Row): Row => Struct.omit(row, ["provisioning"]);
   const removals = async () =>
-    (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect())).filter(
+    (await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256))).filter(
       ({ name, scheduledTime }) => name === "records:removeMachine" && scheduledTime <= Date.now() + 1000,
     );
 
@@ -866,7 +868,7 @@ describe("a worker's record", () => {
     await removed(7, "fw-7");
     expect(isRemoved(await read())).toBe(false);
     await t.run(async (ctx) => {
-      const { _id, _creationTime, ...row } = first(await ctx.db.query("workers").collect());
+      const { _id, _creationTime, ...row } = first(await ctx.db.query("workers").withIndex("by_creation_time").take(256));
       await ctx.db.replace(_id, settled(row));
     });
     await removed(8, "fw-7");
@@ -903,7 +905,7 @@ describe("workers bound to a named pool", () => {
   // Convex pins each mutation's clock to at least the last commit. A runAfter(0) handoff
   // can therefore be due several ticks beyond the test clock, even after its parent finished.
   const finishNextJob = async (name: "records:stopProvisioning" | "records:removeMachine") => {
-    const jobs = () => t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    const jobs = () => t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256));
     const next = first((await jobs()).filter((job) => job.name === name && job.state.kind === "pending").sort((a, b) => a.scheduledTime - b.scheduledTime));
     vi.advanceTimersByTime(Math.max(0, Math.ceil(next.scheduledTime - Date.now())) + 1);
     await t.finishInProgressScheduledFunctions();
@@ -961,7 +963,7 @@ describe("workers bound to a named pool", () => {
     expect(cloud.droplets).toEqual([original]);
     expect(cloud.tags).toEqual([sibling.tag]);
     expect(cloud.firewalls.map(({ id }) => id)).toEqual([known(sibling.maybeFirewallId)]);
-    const grants = await t.run((ctx) => ctx.db.query("grants").collect());
+    const grants = await t.run((ctx) => ctx.db.query("grants").withIndex("by_creation_time").take(256));
     expect(grants).toHaveLength(1);
     expect(first(grants)).toMatchObject({ ...poolGrant, names: "createdIn", holder: WORKFLOW.holder });
   });
@@ -1123,7 +1125,7 @@ describe("workers bound to a named pool", () => {
     expect(await action("workers:createBound", { ...binding(), spec: { ...SPEC, name: "sibling" } })).toMatchObject({ status: "ready" });
     const sibling = at(await workers(), 1);
     await t.run((ctx) => ctx.db.patch(sibling._id, { deadline: Date.now() - 120_000 }));
-    const grants = await t.run((ctx) => ctx.db.query("grants").collect());
+    const grants = await t.run((ctx) => ctx.db.query("grants").withIndex("by_creation_time").take(256));
     cloud.writes = [];
     cloud.dropletQueries = [];
     cloud.apiCredentials.clear();
@@ -1133,7 +1135,7 @@ describe("workers bound to a named pool", () => {
       await t.finishAllScheduledFunctions(() => {});
       expect(await report(body)).toEqual({ status: "refused" });
     } else {
-      const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+      const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256));
       expect(scheduled.map(({ name, args, scheduledTime }) => ({ name, args, scheduledTime }))).toContainEqual({
         name: "records:removeMachine",
         args: [{ tag: record.tag, connection: original }],
@@ -1157,7 +1159,7 @@ describe("workers bound to a named pool", () => {
     expect(ended.state).toBe(example.state);
     expect(isRemoved(ended)).toBe(true);
     expect(isRemoved(untouched)).toBe(false);
-    expect(await t.run((ctx) => ctx.db.query("grants").collect())).toEqual(grants);
+    expect(await t.run((ctx) => ctx.db.query("grants").withIndex("by_creation_time").take(256))).toEqual(grants);
   });
 
   test.each(["recovered", "disconnected", "lost consent", "changed identity", "replaced attachment", "still failing"])(
@@ -1180,7 +1182,9 @@ describe("workers bound to a named pool", () => {
         expect(cloud.writes).toEqual([deletion]);
         expect(isRemoved(first(await workers()))).toBe(false);
         const pending = () =>
-          t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect()).filter(({ state }) => state.kind === "pending"));
+          t.run(async (ctx) =>
+            (await ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256)).filter(({ state }) => state.kind === "pending"),
+          );
         expect(await pending()).toMatchObject([
           {
             name: "records:removeMachine",
@@ -1222,7 +1226,7 @@ describe("workers bound to a named pool", () => {
         }
         expect(await pending()).toEqual([]);
         expect([...cloud.apiCredentials]).toEqual(["shared"]);
-        expect(await t.run((ctx) => ctx.db.query("grants").collect())).toEqual([]);
+        expect(await t.run((ctx) => ctx.db.query("grants").withIndex("by_creation_time").take(256))).toEqual([]);
       } finally {
         vi.useRealTimers();
       }
@@ -1245,7 +1249,7 @@ describe("workers bound to a named pool", () => {
     expect(cloud.droplets).toEqual([]);
     expect(cloud.firewalls).toEqual([]);
     expect(cloud.tags).toEqual([]);
-    expect(await t.run((ctx) => ctx.db.query("grants").collect())).toEqual([]);
+    expect(await t.run((ctx) => ctx.db.query("grants").withIndex("by_creation_time").take(256))).toEqual([]);
     expect(first(await workers()).state).toBe("timedOut");
   });
 
@@ -1503,7 +1507,7 @@ describe("workers bound to a named pool", () => {
       await t.finishInProgressScheduledFunctions();
       expect(cloud.writes).toEqual([]);
       expect(isRemoved(first(await workers()))).toBe(false);
-      const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+      const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256));
       expect(scheduled.filter(({ state }) => state.kind === "pending").map(({ args, scheduledTime }) => ({ args, scheduledTime }))).toContainEqual({
         args: [{ tag: record.tag, connection: original, retry: 1 }],
         scheduledTime: Date.now() + 60_000,
@@ -1686,7 +1690,7 @@ describe("WORKER_SCOPED_POOL", () => {
     cloud.beforeDropletList = async () => {
       cloud.beforeDropletList = NO_PAUSE;
       await t.run(async (ctx) => {
-        const fields = Struct.omit(first(await ctx.db.query("workers").collect()), ["_id", "_creationTime"]);
+        const fields = Struct.omit(first(await ctx.db.query("workers").withIndex("by_creation_time").take(256)), ["_id", "_creationTime"]);
         await ctx.db.insert("workers", { ...fields, worker: `${pool}/concurrent`, tag, ...NO_MACHINE });
       });
       cloud.droplets.push({ ...source, id: 7, name: "concurrent", tags: source.tags.map((one) => (one === active.tag ? tag : one)) });
@@ -1703,7 +1707,8 @@ describe("WORKER_SCOPED_POOL", () => {
       expect(await create({ pool })).toMatchObject({ status: "ready" });
       expect(await create({ pool: "decomp" })).toMatchObject({ status: "ready" });
       await t.run(async (ctx) => {
-        for (const { _id } of await ctx.db.query("workers").collect()) await ctx.db.patch(_id, { deadline: Date.now() - 120_000 });
+        for (const { _id } of await ctx.db.query("workers").withIndex("by_creation_time").take(256))
+          await ctx.db.patch(_id, { deadline: Date.now() - 120_000 });
       });
       const filesystem = `${pool}/cache`;
       await allow([RUN, { ...RUN, instance: pool }, { ...RUN, permission: "administer" }, ADMINISTER_FILESYSTEMS]);
@@ -1860,7 +1865,7 @@ describe("scoped filesystem proof", () => {
     vpcIds: ["vpc-nyc2"],
   };
   const target = (shareId: string) => ({ connection, caller: admin, id, shareId });
-  const receipts = () => t.run((ctx) => ctx.db.query("freshShares").collect());
+  const receipts = () => t.run((ctx) => ctx.db.query("freshShares").withIndex("by_creation_time").take(256));
 
   beforeEach(async () => {
     process.env["WORKER_SCOPED_POOL"] = pool;
@@ -2223,11 +2228,11 @@ describe("upgrading a mounted connector in place", () => {
   const migrate = (args: { connection: string; organization: string }) => mutation("connection:migrateFilesystems", args);
   const snapshot = () =>
     t.run(async (ctx) => ({
-      connections: await ctx.db.query("connections").collect(),
-      grants: await ctx.db.query("grants").collect(),
-      uses: await ctx.db.query("connectionUses").collect(),
-      workers: await ctx.db.query("workers").collect(),
-      scheduled: await ctx.db.system.query("_scheduled_functions").collect(),
+      connections: await ctx.db.query("connections").withIndex("by_creation_time").take(256),
+      grants: await ctx.db.query("grants").withIndex("by_creation_time").take(256),
+      uses: await ctx.db.query("connectionUses").withIndex("by_creation_time").take(256),
+      workers: await ctx.db.query("workers").withIndex("by_creation_time").take(256),
+      scheduled: await ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256),
     }));
 
   // Reconstruct the old stored spelling without using the new API to authorize a legacy type.
@@ -2242,7 +2247,7 @@ describe("upgrading a mounted connector in place", () => {
       for (const grant of await ctx.db
         .query("grants")
         .withIndex("by_connection_and_holder", (q) => q.eq("connection", id))
-        .collect()) {
+        .take(256)) {
         if (grant.resourceType === "filesystem") await ctx.db.patch(grant._id, { resourceType: "volume" });
       }
     });
@@ -2355,7 +2360,8 @@ describe("the account's status", () => {
   const status = async () => first(await accounts()).status;
   const endsSoon = () =>
     t.run(async (ctx) => {
-      for (const one of await ctx.db.query("connections").collect()) await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
+      for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
+        await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
     });
   const signInAgain = () => action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested: OFFERED_TYPES });
   beforeEach(() => allow([RUN]));

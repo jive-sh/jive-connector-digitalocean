@@ -107,6 +107,8 @@ export const recordedFreshShare = internalQuery({
   },
 });
 
+const MAX_WORKERS_LIST = 512;
+
 /** The organization's workers whose machines aren't confirmed gone: what the sweep checks. */
 export const withMachines = internalQuery({
   args: withMachinesArgs.fields,
@@ -114,18 +116,16 @@ export const withMachines = internalQuery({
     ctx.db
       .query("workers")
       .withIndex("by_organization_and_machine_removed", (q) => q.eq("organization", organization).eq(...encodeRemoval(["machineRemovedAt", Option.none()])))
-      .collect(),
+      .take(MAX_WORKERS_LIST),
 });
 
 export const inPool = internalQuery({
   args: inPoolArgs.fields,
-  handler: async (ctx, { organization, pool }) =>
-    (
-      await ctx.db
-        .query("workers")
-        .withIndex("by_organization_and_worker", (q) => q.eq("organization", organization))
-        .collect()
-    ).filter(({ worker }) => worker.startsWith(`${pool}/`)),
+  handler: (ctx, { organization, pool }) =>
+    ctx.db
+      .query("workers")
+      .withIndex("by_organization_and_worker", (q) => q.eq("organization", organization).gte("worker", `${pool}/`).lt("worker", `${pool}0`))
+      .take(MAX_WORKERS_LIST),
 });
 
 /** The record of a worker about to be started; nothing when one of that id already exists, which is never replaced. */

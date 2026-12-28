@@ -162,16 +162,16 @@ const SCOPES_OF_TYPE: Record<ResourceType, ReadonlyArray<Scope>> = {
   ],
 };
 
-/** Every resource type this connector offers, in the provider's order. */
-export const OFFERED_TYPES: ReadonlyArray<RequestedResource> = Object.keys(SCOPES_OF_TYPE).map((resourceType) => ({ provider: PROVIDER, resourceType }));
+/** Every resource type this connector provides, in the provider's order. */
+export const EVERY_RESOURCE_TYPE: ReadonlyArray<RequestedResource> = Object.keys(SCOPES_OF_TYPE).map((resourceType) => ({ provider: PROVIDER, resourceType }));
 
 /** Derive coverage from the provider's token response, independently of what the user requested. */
 export const resourcesCoveredBy = (scopes: ReadonlySet<string>): ReadonlyArray<RequestedResource> =>
-  OFFERED_TYPES.filter(
-    ({ resourceType }) => isOffered(resourceType) && SCOPES_OF_TYPE[resourceType].every(({ resource, action }) => scopes.has(`${resource}:${action}`)),
+  EVERY_RESOURCE_TYPE.filter(
+    ({ resourceType }) => isResourceType(resourceType) && SCOPES_OF_TYPE[resourceType].every(({ resource, action }) => scopes.has(`${resource}:${action}`)),
   );
 
-const isOffered = (resourceType: string): resourceType is ResourceType => Object.hasOwn(SCOPES_OF_TYPE, resourceType);
+const isResourceType = (resourceType: string): resourceType is ResourceType => Object.hasOwn(SCOPES_OF_TYPE, resourceType);
 
 /** The words with `last` before the last one: "a", "a and b", "a, b and c". */
 const joined = ({ words, last }: { readonly words: ReadonlyArray<string>; readonly last: string }): string =>
@@ -214,7 +214,7 @@ const warningOf = (scopes: ReadonlyArray<Scope>): string => {
 export const credentialFor = ({ requested }: { readonly requested: ReadonlyArray<RequestedResource> }): CredentialRequest => {
   if (requested.length === 0) throw new Error("credentialFor needs at least one requested resource type");
   const types = requested.map(({ provider, resourceType }) => {
-    if (provider !== PROVIDER || !isOffered(resourceType)) throw new Error(`the DigitalOcean connector doesn't offer ${provider} ${resourceType}`);
+    if (provider !== PROVIDER || !isResourceType(resourceType)) throw new Error(`the DigitalOcean connector doesn't offer ${provider} ${resourceType}`);
     return resourceType;
   });
   const wanted = types.flatMap((type) => SCOPES_OF_TYPE[type]);

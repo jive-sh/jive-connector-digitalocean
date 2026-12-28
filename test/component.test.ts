@@ -7,7 +7,7 @@ import { makeFunctionReference } from "convex/server";
 import { openCredential, sealCredential } from "jive-abstract-connector";
 import { digitalOceanOAuth } from "../src/oauth";
 import { OUTPUT_LIMIT } from "../src/component/bootScript";
-import { credentialFor, OFFERED_TYPES } from "../src/component/credential";
+import { credentialFor, EVERY_RESOURCE_TYPE } from "../src/component/credential";
 import schema from "../src/component/schema";
 import { workerRecordOf, type WorkerRecord } from "../src/component/workerRecord";
 import type { Doc } from "../src/component/_generated/dataModel";
@@ -135,7 +135,7 @@ beforeEach(async () => {
   process.env["DIGITALOCEAN_OAUTH_URL"] = `${server.url.origin}/oauth`;
   t = convexTest(schema, modules);
   const blob = consent({});
-  connection = connectedAs(await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob, requested: OFFERED_TYPES }));
+  connection = connectedAs(await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob, requested: EVERY_RESOURCE_TYPE }));
   cloud.writes = [];
 });
 
@@ -158,7 +158,7 @@ describe("connecting", () => {
     const before = await query("connection:status", { connection, organization: ORGANIZATION });
     const workerScopes = credentialFor({ requested: [WORKER] }).request.scopes.join(" ");
     for (const { maybeScopes, requested } of [
-      { maybeScopes: Option.some(workerScopes), requested: OFFERED_TYPES },
+      { maybeScopes: Option.some(workerScopes), requested: EVERY_RESOURCE_TYPE },
       { maybeScopes: Option.some(`${workerScopes} billing:read`), requested: [WORKER] },
       { maybeScopes: Option.none(), requested: [WORKER] },
     ]) {
@@ -179,7 +179,7 @@ describe("connecting", () => {
     const [, ...rest] = digitalOceanOAuth.scopes;
     cloud.maybeConsentScopes = Option.some([...rest, "billing:read"].join(" "));
     expect(
-      await action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES }),
+      await action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({ code: OTHER_CODE }), requested: EVERY_RESOURCE_TYPE }),
     ).toMatchObject({ status: "refused", reason: expect.stringContaining("granted different permissions") });
     expect(cloud.revoked).toEqual([OTHER_ACCESS_TOKEN]);
   });
@@ -195,7 +195,7 @@ describe("connecting", () => {
     const run = () =>
       variable === "DIGITALOCEAN_API_URL"
         ? create()
-        : action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({}), requested: OFFERED_TYPES });
+        : action("connection:connect", { organization: "org-other", reach: ["x"], blob: consent({}), requested: EVERY_RESOURCE_TYPE });
     expect(await run()).toMatchObject({ status: "refused" });
     expect(cloud.requests).toBe(0);
   });
@@ -221,7 +221,7 @@ describe("connecting", () => {
       organization: ORGANIZATION,
       reach: ["decomp"],
       blob: consent({ code: OTHER_CODE }),
-      requested: OFFERED_TYPES,
+      requested: EVERY_RESOURCE_TYPE,
     });
     expect(answer).toMatchObject({ status: "refused" });
     expect(cloud.revoked).toEqual([OTHER_ACCESS_TOKEN]);
@@ -232,10 +232,13 @@ describe("connecting", () => {
     const requested = [WORKER];
     const replacing = { connection, organization: ORGANIZATION };
     await allow([RUN, MOUNT, ADMINISTER_FILESYSTEMS]);
-    const offers = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ resourceType: Schema.String, label: Schema.NonEmptyString })))(
-      await query("connection:offers", {}),
+    const providers = Schema.decodeUnknownSync(
+      Schema.Array(Schema.Struct({ resourceTypes: Schema.Array(Schema.Struct({ name: Schema.String, label: Schema.NonEmptyString })) })),
+    )(await query("connection:schema", {}));
+    const filesystem = the(
+      providers.flatMap((provider) => provider.resourceTypes),
+      ({ name }) => name === FILESYSTEM.resourceType,
     );
-    const filesystem = the(offers, ({ resourceType }) => resourceType === FILESYSTEM.resourceType);
     const { request, warning } = credentialFor({ requested });
     expect(await query("connection:request", { requested, replacing })).toEqual({
       status: "ready",
@@ -259,7 +262,7 @@ describe("connecting", () => {
 
   test("a code DigitalOcean refuses connects nothing, and its words don't come back", async () => {
     const blob = consent({ code: "stolen" });
-    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob, requested: OFFERED_TYPES });
+    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob, requested: EVERY_RESOURCE_TYPE });
     expect(answer).toMatchObject({ status: "refused" });
     expect(JSON.stringify(answer)).not.toContain(LEAK);
   });
@@ -270,7 +273,7 @@ describe("connecting", () => {
     { name: "a region outside the declared choices", brought: { ...CONSENT, inputs: { region: "sfo2" } } },
     { name: "no inputs", brought: Struct.omit(CONSENT, ["inputs"]) },
   ])("$name connects nothing", async ({ brought }) => {
-    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob: JSON.stringify(brought), requested: OFFERED_TYPES });
+    const answer = await action("connection:connect", { organization: "org-other", reach: ["x"], blob: JSON.stringify(brought), requested: EVERY_RESOURCE_TYPE });
     expect(answer).toMatchObject({ status: "refused" });
   });
 
@@ -367,7 +370,7 @@ describe("several DigitalOcean teams in one organization", () => {
   /** Connects the organization's second team, and lets the workflow run workers through it too. */
   const connectOtherTeam = async (): Promise<string> => {
     const other = connectedAs(
-      await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: OFFERED_TYPES }),
+      await action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({ code: OTHER_CODE }), requested: EVERY_RESOURCE_TYPE }),
     );
     await mutation("connection:allow", {
       connection: other,
@@ -917,7 +920,7 @@ describe("workers bound to a named pool", () => {
         owner: "sam",
         uses: [{ organization: ORGANIZATION, reach: [SPEC.pool, "inputs"] }],
         blob: consent({ code: SHARED_CODE }),
-        requested: OFFERED_TYPES,
+        requested: EVERY_RESOURCE_TYPE,
       }),
     );
     expect(shared).not.toBe(connection);
@@ -1952,7 +1955,7 @@ describe("scoped filesystem proof", () => {
         owner: "sam",
         uses: [{ organization: ORGANIZATION, reach: [pool] }],
         blob: consent({ code: SHARED_CODE }),
-        requested: OFFERED_TYPES,
+        requested: EVERY_RESOURCE_TYPE,
       }),
     );
     await mutation("connection:allow", {
@@ -2055,7 +2058,7 @@ describe("filesystems", () => {
         owner: "sam",
         uses: [{ organization: ORGANIZATION, reach: [SPEC.pool] }],
         blob: consent({ code: SHARED_CODE }),
-        requested: OFFERED_TYPES,
+        requested: EVERY_RESOURCE_TYPE,
       }),
     );
     expect(selected).not.toBe(connection);
@@ -2307,7 +2310,7 @@ describe("upgrading a mounted connector in place", () => {
       { organization: "org-a", reach: ["decomp"] },
       { organization: "org-b", reach: ["other"] },
     ];
-    const shared = connectedAs(await action("connection:connectShared", { owner: "sam", uses, blob: consent({}), requested: OFFERED_TYPES }));
+    const shared = connectedAs(await action("connection:connectShared", { owner: "sam", uses, blob: consent({}), requested: EVERY_RESOURCE_TYPE }));
     for (const { organization } of uses) {
       await mutation("connection:allow", {
         connection: shared,
@@ -2343,7 +2346,12 @@ describe("upgrading a mounted connector in place", () => {
     const legacy = { provider: "compute", resourceType: "volume" };
     expect(await query("connection:request", { requested: [legacy] })).toMatchObject({ status: "refused" });
     await expect(allow([{ ...MOUNT, resourceType: "volume" }])).rejects.toThrow();
-    expect(await query("connection:offers", {})).toEqual([expect.objectContaining(WORKER), expect.objectContaining(FILESYSTEM)]);
+    expect(await query("connection:schema", {})).toEqual([
+      expect.objectContaining({
+        provider: WORKER.provider,
+        resourceTypes: [expect.objectContaining({ name: WORKER.resourceType }), expect.objectContaining({ name: FILESYSTEM.resourceType })],
+      }),
+    ]);
   });
 
   test("connection.schema describes the compute provider and its worker and filesystem resource types", async () => {
@@ -2363,7 +2371,7 @@ describe("the account's status", () => {
       for (const one of await ctx.db.query("connections").withIndex("by_creation_time").take(256))
         await ctx.db.patch(one._id, { expiresAt: Date.now() + 1000 });
     });
-  const signInAgain = () => action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested: OFFERED_TYPES });
+  const signInAgain = () => action("connection:connect", { organization: ORGANIZATION, reach: ["decomp"], blob: consent({}), requested: EVERY_RESOURCE_TYPE });
   beforeEach(() => allow([RUN]));
 
   test("is expired once DigitalOcean refuses the token, until the person signs in again", async () => {
@@ -2661,7 +2669,7 @@ describe("persistent workers and in-place updates", () => {
         organization: ORGANIZATION,
         reach: ["decomp"],
         blob: consent({ code: OTHER_CODE }),
-        requested: OFFERED_TYPES,
+        requested: EVERY_RESOURCE_TYPE,
       }),
     );
     await mutation("connection:allow", { connection: otherTeam, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: [ADMINISTER_WORKERS] });

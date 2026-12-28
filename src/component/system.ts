@@ -19,7 +19,7 @@ import {
   consentOfBlob,
   credentialFor,
   credentialOfBlob,
-  OFFERED_TYPES,
+  EVERY_RESOURCE_TYPE,
   resourcesCoveredBy,
   type DigitalOceanCredential,
   type SealedCredential,
@@ -876,7 +876,7 @@ export function digitalOceanSystem(input: {
         }
       }),
     // The previous fixed sign-in asked for all API permissions the two resource types exercise.
-    legacyResources: OFFERED_TYPES,
+    legacyResources: EVERY_RESOURCE_TYPE,
     setupSteps: [],
     credentialFor: (input) => {
       const { request, warning } = credentialFor(input);

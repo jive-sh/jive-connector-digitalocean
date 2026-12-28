@@ -3,7 +3,7 @@ import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { Array as Arr, Effect, Option, Schema, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
-import { OFFERED_TYPES } from "../src/component/credential";
+import { EVERY_RESOURCE_TYPE } from "../src/component/credential";
 import { digitalOceanApiLayer } from "../src/component/digitalOceanApi/impl";
 import { DigitalOceanApi } from "../src/component/digitalOceanApi/interface";
 import schema from "../src/component/schema";
@@ -67,7 +67,7 @@ beforeEach(async () => {
       organization: ORGANIZATION,
       reach: ["decomp"],
       blob: JSON.stringify({ code: CODE, verifier: VERIFIER, redirectUri: REDIRECT_URI, inputs: { region: "atl1" } }),
-      requested: OFFERED_TYPES,
+      requested: EVERY_RESOURCE_TYPE,
     }),
   );
   await allow([

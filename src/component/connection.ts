@@ -29,7 +29,6 @@ export const additionalAccountsActive: typeof connector.connection.additionalAcc
 export const connect: typeof connector.connection.connect = connector.connection.connect;
 export const connectShared: typeof connector.connection.connectShared = connector.connection.connectShared;
 export const request: typeof connector.connection.request = connector.connection.request;
-export const offers: typeof connector.connection.offers = connector.connection.offers;
 export const exportSealed: typeof connector.connection.exportSealed = connector.connection.exportSealed;
 export const importSealed: typeof connector.connection.importSealed = connector.connection.importSealed;
 export const disconnect: typeof connector.connection.disconnect = connector.connection.disconnect;

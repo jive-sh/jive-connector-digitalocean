@@ -2,11 +2,11 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-digitalocean",
   "description": "The Jive connector for DigitalOcean, one sign-in for each DigitalOcean team. It provides compute: each worker runs a container image on a droplet of its own—persistently or with an optional timeout—behind a Cloud Firewall and Docker isolation, mounts network file shares as filesystems, supports in-place image updates, and cleans up its machine once ended or removed.",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-connector cicd get-config",
+    "jive:cicd:build:plan": "jive-connector cicd build-plan",
     "jive:cicd:build": "jive-connector cicd build",
     "jive:cicd:audit": "jive-connector cicd audit",
     "jive:cicd:deploy:plan": "jive-connector cicd deploy-plan",
@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "effect": "4.2.0",
-    "jive-abstract-connector": "0.23.0",
+    "jive-abstract-connector": "0.25.0",
     "jive-resource-provider-compute": "0.3.0"
   },
   "peerDependencies": {
@@ -29,23 +29,5 @@
     "convex-test": "0.0.75",
     "typescript": "^5.9.3"
   },
-  "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
-    }
-  }
+  "jive": {}
 }

@@ -6,6 +6,7 @@ import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { openCredential, sealCredential } from "jive-abstract-connector";
 import { digitalOceanOAuth } from "../src/oauth";
+import { NFS_REGIONS } from "../src/regions";
 import { OUTPUT_LIMIT } from "../src/component/bootScript";
 import { credentialFor, EVERY_RESOURCE_TYPE } from "../src/component/credential";
 import schema from "../src/component/schema";
@@ -2364,12 +2365,54 @@ describe("upgrading a mounted connector in place", () => {
     ]);
   });
 
-  test("connection.schema describes the compute provider and its worker and filesystem resource types", async () => {
-    expect(await query("connection:schema", {})).toEqual([
-      expect.objectContaining({
+  test("connection.schema describes the compute provider and its worker and filesystem resource types with permissionCapabilities", async () => {
+    const ResourceType = Schema.Struct({
+      name: Schema.String,
+      module: Schema.String,
+      permissions: Schema.Array(Schema.String),
+      maybePermissionCapabilities: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
+    }).pipe(Schema.encodeKeys({ maybePermissionCapabilities: "permissionCapabilities" }));
+    const Provider = Schema.Struct({
+      provider: Schema.String,
+      resourceTypes: Schema.Array(ResourceType),
+    });
+    const decoded = Schema.decodeUnknownSync(Schema.Array(Provider))(await query("connection:schema", {}));
+    expect(
+      decoded.map(({ provider, resourceTypes }) => ({
+        provider,
+        resourceTypes: resourceTypes.map(({ name, module }) => ({ name, module })),
+      })),
+    ).toEqual([
+      {
         provider: "compute",
-        resourceTypes: [expect.objectContaining({ name: "worker", module: "workers" }), expect.objectContaining({ name: "filesystem", module: "filesystems" })],
-      }),
+        resourceTypes: [
+          { name: "worker", module: "workers" },
+          { name: "filesystem", module: "filesystems" },
+        ],
+      },
+    ]);
+    for (const resourceType of decoded.flatMap(({ resourceTypes }) => resourceTypes)) {
+      const capabilities = known(resourceType.maybePermissionCapabilities);
+      expect(Object.keys(capabilities).sort()).toEqual([...resourceType.permissions].sort());
+      for (const entries of Object.values(capabilities)) {
+        expect(entries.length).toBeGreaterThan(0);
+        expect(entries.every((entry) => entry.trim().length > 0)).toBe(true);
+      }
+    }
+  });
+
+  test("connection.options and connection.setupSteps expose DigitalOcean's sign-in metadata", async () => {
+    expect(await query("connection:setupSteps", {})).toEqual([]);
+    expect(await query("connection:options", {})).toEqual([
+      {
+        id: "default",
+        label: "DigitalOcean account (OAuth)",
+        description: "Sign in with your DigitalOcean team via OAuth.",
+        canonicalType: "account",
+        signInHost: "cloud.digitalocean.com",
+        inputs: [{ name: "region", input: { _tag: "Choice", options: [...NFS_REGIONS] } }],
+        steps: [{ kind: "oauth-pkce" }, { kind: "done" }],
+      },
     ]);
   });
 });

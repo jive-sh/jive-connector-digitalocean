@@ -1,5 +1,6 @@
 import { Option } from "effect";
-import { defineConnector } from "jive-abstract-connector";
+import { connectionOptionsOf, defineConnector } from "jive-abstract-connector";
+import { digitalOceanIdentity } from "../identity";
 import { scopedCompute } from "./scopedCompute";
 import type { SealedCredential } from "./credential";
 import { DIGITALOCEAN_API_URL } from "./digitalOceanApi/impl";
@@ -24,6 +25,7 @@ export const system: ReturnType<typeof digitalOceanSystem> = digitalOceanSystem(
 
 export const connector: ReturnType<typeof defineConnector<readonly [typeof scopedCompute], SealedCredential>> = defineConnector({
   providers: [scopedCompute],
+  connectionOptions: connectionOptionsOf(digitalOceanIdentity.signIn),
   system,
   requireAccountActivation: () => false,
 });

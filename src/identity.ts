@@ -11,7 +11,11 @@ export const digitalOceanIdentity = {
   name: "DigitalOcean",
   signIn: {
     _tag: "Offered",
+    canonicalType: "account",
+    label: "DigitalOcean account (OAuth)",
+    description: "Sign in with your DigitalOcean team via OAuth.",
     declaration: {
+      signInHost: "cloud.digitalocean.com",
       inputs: [{ name: "region", input: { _tag: "Choice", options: NFS_REGIONS } }],
       steps: [{ kind: "oauth-pkce" }, { kind: "done" }],
     },

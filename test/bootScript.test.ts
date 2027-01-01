@@ -197,96 +197,89 @@ describe("the boot script", () => {
     expect(prepareCalls).toHaveLength(2);
     const evaluated = Bun.spawnSync(["bash", "-c", ['prepare_rw_filesystem() { printf \'%s|%s|%s\\n\' "$1" "$2" "$3"; }', ...prepareCalls].join("\n")]);
     expect(evaluated.exitCode).toBe(0);
-    expect(evaluated.stdout.toString()).toBe(
-      [
-        `/run/jive/mounts/0|addr=10.1.0.3,nfsvers=4.1,rw|10.1.0.3:${trickyPath}`,
-        "/run/jive/mounts/1|addr=fd00::1,nfsvers=4.1,rw|[fd00::1]:/team/out",
-        "",
-      ].join("\n"),
-    );
+    const line0 = `/run/jive/mounts/0|addr=10.1.0.3,nfsvers=4.1,rw|10.1.0.3:${trickyPath}`;
+    const line1 = "/run/jive/mounts/1|addr=fd00::1,nfsvers=4.1,rw|[fd00::1]:/team/out";
+    expect(evaluated.stdout.toString()).toBe(`${line0}\n${line1}\n`);
   });
 
-  test.if(process.platform === "linux")(
-    "prepare_rw_filesystem makes non-writable roots 0777 non-recursively, skips chmod when already 0777, and fails loudly on mount or chmod errors",
-    () => {
-      const lines = bootScript({ ...INPUT, filesystems: [MOUNT] }).split("\n");
-      const start = lines.indexOf("prepare_rw_filesystem() {");
-      const end = lines.indexOf("}", start);
-      expect(start).toBeGreaterThan(-1);
-      expect(end).toBeGreaterThan(start);
-      const prepareFn = lines.slice(start, end + 1).join("\n");
-      const runHarness = (body: ReadonlyArray<string>) => {
-        const script = ["set -eu", "tmp=$(mktemp -d)", "trap 'rm -rf \"$tmp\"' EXIT", 'LOG="$tmp/task.log"', ': > "$LOG"', ...body].join("\n");
-        return Bun.spawnSync(["bash", "-c", script]);
-      };
+  test.if(process.platform === "linux")("prepare_rw_filesystem prepares non-writable roots, skips 0777, and fails loudly on errors", () => {
+    const lines = bootScript({ ...INPUT, filesystems: [MOUNT] }).split("\n");
+    const start = lines.indexOf("prepare_rw_filesystem() {");
+    const end = lines.indexOf("}", start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const prepareFn = lines.slice(start, end + 1).join("\n");
+    const runHarness = (body: ReadonlyArray<string>) => {
+      const script = ["set -eu", "tmp=$(mktemp -d)", "trap 'rm -rf \"$tmp\"' EXIT", 'LOG="$tmp/task.log"', ': > "$LOG"', ...body].join("\n");
+      return Bun.spawnSync(["bash", "-c", script]);
+    };
 
-      const prepared = runHarness([
-        'fail() { echo "FAIL:$1"; exit 1; }',
-        "mounted=0",
-        "unmounted=0",
-        "modes=''",
-        "mount() {",
-        '  [ "$1" = "-i" ] && [ "$2" = "-t" ] && [ "$3" = "nfs4" ] && [ "$4" = "-o" ] && [ "$6" = "--" ] || return 1',
-        "  mounted=$((mounted + 1))",
-        '  chmod 0755 "$8"',
-        '  mkdir "$8/sub"',
-        '  chmod 0700 "$8/sub"',
-        '  : > "$8/secret"',
-        '  chmod 0600 "$8/secret"',
-        "}",
-        "umount() {",
-        '  [ "$1" = "-i" ] && [ "$2" = "--" ] || return 1',
-        "  unmounted=$((unmounted + 1))",
-        '  modes="$(stat -c %a "$3") $(stat -c %a "$3/sub") $(stat -c %a "$3/secret")"',
-        '  rm -rf "$3/sub" "$3/secret"',
-        "}",
-        prepareFn,
-        "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
-        'printf \'%s mounted=%s unmounted=%s exists=%s\\n\' "$modes" "$mounted" "$unmounted" "$([ -e "$tmp/mnt" ] && echo yes || echo no)"',
-      ]);
-      expect(prepared.exitCode).toBe(0);
-      expect(prepared.stdout.toString()).toBe("777 700 600 mounted=1 unmounted=1 exists=no\n");
+    const prepared = runHarness([
+      'fail() { echo "FAIL:$1"; exit 1; }',
+      "mounted=0",
+      "unmounted=0",
+      "modes=''",
+      "mount() {",
+      '  [ "$1" = "-i" ] && [ "$2" = "-t" ] && [ "$3" = "nfs4" ] && [ "$4" = "-o" ] && [ "$6" = "--" ] || return 1',
+      "  mounted=$((mounted + 1))",
+      '  chmod 0755 "$8"',
+      '  mkdir "$8/sub"',
+      '  chmod 0700 "$8/sub"',
+      '  : > "$8/secret"',
+      '  chmod 0600 "$8/secret"',
+      "}",
+      "umount() {",
+      '  [ "$1" = "-i" ] && [ "$2" = "--" ] || return 1',
+      "  unmounted=$((unmounted + 1))",
+      '  modes="$(stat -c %a "$3") $(stat -c %a "$3/sub") $(stat -c %a "$3/secret")"',
+      '  rm -rf "$3/sub" "$3/secret"',
+      "}",
+      prepareFn,
+      "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
+      'printf \'%s mounted=%s unmounted=%s exists=%s\\n\' "$modes" "$mounted" "$unmounted" "$([ -e "$tmp/mnt" ] && echo yes || echo no)"',
+    ]);
+    expect(prepared.exitCode).toBe(0);
+    expect(prepared.stdout.toString()).toBe("777 700 600 mounted=1 unmounted=1 exists=no\n");
 
-      const alreadyWritable = runHarness([
-        'fail() { echo "FAIL:$1"; exit 1; }',
-        "chmod_called=0",
-        "unmounted=0",
-        'mount() { command chmod 0777 "$8"; }',
-        "chmod() { chmod_called=$((chmod_called + 1)); return 1; }",
-        "umount() { unmounted=$((unmounted + 1)); }",
-        prepareFn,
-        "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
-        'printf \'chmod=%s unmounted=%s\\n\' "$chmod_called" "$unmounted"',
-      ]);
-      expect(alreadyWritable.exitCode).toBe(0);
-      expect(alreadyWritable.stdout.toString()).toBe("chmod=0 unmounted=1\n");
+    const alreadyWritable = runHarness([
+      'fail() { echo "FAIL:$1"; exit 1; }',
+      "chmod_called=0",
+      "unmounted=0",
+      'mount() { command chmod 0777 "$8"; }',
+      "chmod() { chmod_called=$((chmod_called + 1)); return 1; }",
+      "umount() { unmounted=$((unmounted + 1)); }",
+      prepareFn,
+      "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
+      'printf \'chmod=%s unmounted=%s\\n\' "$chmod_called" "$unmounted"',
+    ]);
+    expect(alreadyWritable.exitCode).toBe(0);
+    expect(alreadyWritable.stdout.toString()).toBe("chmod=0 unmounted=1\n");
 
-      const mountFailed = runHarness([
-        "chmod_called=0",
-        "unmounted=0",
-        'fail() { printf \'FAIL:%s chmod=%s umount=%s exists=%s\\n\' "$1" "$chmod_called" "$unmounted" "$([ -e "$tmp/mnt" ] && echo yes || echo no)"; exit 1; }',
-        "mount() { echo 'mount failed' >&2; return 32; }",
-        "chmod() { chmod_called=$((chmod_called + 1)); }",
-        "umount() { unmounted=$((unmounted + 1)); }",
-        prepareFn,
-        "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
-      ]);
-      expect(mountFailed.exitCode).toBe(1);
-      expect(mountFailed.stdout.toString()).toBe("FAIL:a filesystem could not be mounted chmod=0 umount=0 exists=no\n");
+    const mountFailed = runHarness([
+      "chmod_called=0",
+      "unmounted=0",
+      'fail() { printf \'FAIL:%s chmod=%s umount=%s exists=%s\\n\' "$1" "$chmod_called" "$unmounted" "$([ -e "$tmp/mnt" ] && echo yes || echo no)"; exit 1; }',
+      "mount() { echo 'mount failed' >&2; return 32; }",
+      "chmod() { chmod_called=$((chmod_called + 1)); }",
+      "umount() { unmounted=$((unmounted + 1)); }",
+      prepareFn,
+      "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
+    ]);
+    expect(mountFailed.exitCode).toBe(1);
+    expect(mountFailed.stdout.toString()).toBe("FAIL:a filesystem could not be mounted chmod=0 umount=0 exists=no\n");
 
-      const chmodFailed = runHarness([
-        "unmounted=0",
-        'fail() { printf \'FAIL:%s umount=%s exists=%s\\n\' "$1" "$unmounted" "$([ -e "$tmp/mnt" ] && echo yes || echo no)"; exit 1; }',
-        'mount() { command chmod 0755 "$8"; }',
-        "chmod() { echo 'Operation not permitted' >&2; return 1; }",
-        "umount() { unmounted=$((unmounted + 1)); }",
-        prepareFn,
-        "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
-      ]);
-      expect(chmodFailed.exitCode).toBe(1);
-      expect(chmodFailed.stdout.toString()).toBe("FAIL:a filesystem could not be prepared umount=1 exists=no\n");
-    },
-  );
+    const chmodFailed = runHarness([
+      "unmounted=0",
+      'fail() { printf \'FAIL:%s umount=%s exists=%s\\n\' "$1" "$unmounted" "$([ -e "$tmp/mnt" ] && echo yes || echo no)"; exit 1; }',
+      'mount() { command chmod 0755 "$8"; }',
+      "chmod() { echo 'Operation not permitted' >&2; return 1; }",
+      "umount() { unmounted=$((unmounted + 1)); }",
+      prepareFn,
+      "prepare_rw_filesystem \"$tmp/mnt\" 'addr=10.1.0.3,nfsvers=4.1,rw' '10.1.0.3:/team/cache'",
+    ]);
+    expect(chmodFailed.exitCode).toBe(1);
+    expect(chmodFailed.stdout.toString()).toBe("FAIL:a filesystem could not be prepared umount=1 exists=no\n");
+  });
 });
 
 describe("the network a step's kind allows", () => {

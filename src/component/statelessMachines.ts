@@ -87,7 +87,7 @@ export async function machineTagsFor(input: {
   if (input.organization.trim().length === 0) return Result.fail("organization must be non-empty");
   if (input.deployment.trim().length === 0) return Result.fail("deployment must be non-empty");
   const encodedWorkerId = encodeWorkerIdTag(input.worker);
-  if (Result.isFailure(encodedWorkerId)) return encodedWorkerId;
+  if (Result.isFailure(encodedWorkerId)) return Result.fail(encodedWorkerId.failure);
   const [deploymentTag, machineTag] = await Promise.all([
     deploymentTagOf(input.organization, input.deployment),
     machineTagOf(input.organization, input.deployment, input.worker),

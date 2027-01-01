@@ -29,7 +29,6 @@ const ENVIRONMENT = ["CONNECTION_KEY", "WORKER_REPORT_URL", "WORKER_SCOPED_POOL"
 const before = ENVIRONMENT.map((name) => ({ name, maybeValue: Option.fromUndefinedOr(process.env[name]) }));
 
 const ORGANIZATION = "org-acme";
-const WORKFLOW = { holder: "workflow:do-contracts", organization: ORGANIZATION };
 type Args = Record<string, unknown>;
 
 const connectedAs = (answer: unknown): string =>
@@ -41,9 +40,6 @@ let connection: string;
 
 const action = (name: string, args: Args) => t.action(makeFunctionReference<"action", Args, unknown>(name), args);
 const query = (name: string, args: Args) => t.query(makeFunctionReference<"query", Args, unknown>(name), args);
-const mutation = (name: string, args: Args) => t.mutation(makeFunctionReference<"mutation", Args, unknown>(name), args);
-const allow = (grants: ReadonlyArray<Record<string, string>>) =>
-  mutation("connection:allow", { connection, organization: ORGANIZATION, holder: WORKFLOW.holder, grants: [...grants] });
 
 beforeAll(() => {
   server = serveDigitalOcean();
@@ -70,11 +66,6 @@ beforeEach(async () => {
       requested: EVERY_RESOURCE_TYPE,
     }),
   );
-  await allow([
-    { resourceType: "worker", instance: "*", permission: "run" },
-    { resourceType: "filesystem", instance: "*", permission: "administer" },
-    { resourceType: "filesystem", instance: "*", permission: "mount" },
-  ]);
   cloud.writes = [];
 });
 
@@ -142,7 +133,7 @@ describe("filesystem wire-contract edge cases and secret redaction", () => {
     expect(
       await action("filesystems:create", {
         connection,
-        caller: WORKFLOW,
+        organization: ORGANIZATION,
         spec: { pool: "decomp", name: "tiny", region: "atl1", sizeGib: 10 },
       }),
     ).toMatchObject({ status: "refused", reason: expect.stringContaining("at least 50 GiB") });
@@ -150,7 +141,7 @@ describe("filesystem wire-contract edge cases and secret redaction", () => {
     expect(
       await action("filesystems:create", {
         connection,
-        caller: WORKFLOW,
+        organization: ORGANIZATION,
         spec: { pool: "decomp", name: "no-vpc", region: "sfo3", sizeGib: 100 },
       }),
     ).toMatchObject({ status: "refused", reason: expect.stringContaining("sfo3 has no default VPC") });
@@ -160,7 +151,7 @@ describe("filesystem wire-contract edge cases and secret redaction", () => {
     expect(
       await action("filesystems:create", {
         connection,
-        caller: WORKFLOW,
+        organization: ORGANIZATION,
         spec: { pool: "decomp", name: "cache", region: "atl1", sizeGib: 100 },
       }),
     ).toMatchObject({ status: "ready", resource: { id: "decomp/cache", sizeGib: 100 } });
@@ -169,7 +160,7 @@ describe("filesystem wire-contract edge cases and secret redaction", () => {
     expect(
       await action("filesystems:update", {
         connection,
-        caller: WORKFLOW,
+        organization: ORGANIZATION,
         id: "decomp/cache",
         changes: { sizeGib: 100 },
       }),
@@ -179,7 +170,7 @@ describe("filesystem wire-contract edge cases and secret redaction", () => {
     expect(
       await action("filesystems:update", {
         connection,
-        caller: WORKFLOW,
+        organization: ORGANIZATION,
         id: "decomp/cache",
         changes: { sizeGib: 50 },
       }),
@@ -191,7 +182,7 @@ describe("filesystem wire-contract edge cases and secret redaction", () => {
     const hexSecret = "deadbeef0123456789abcdef0123456789abcdef";
     for (const status of [429, 503]) {
       cloud.maybeEveryCall = Option.some(() => Response.json({ message: `quota exceeded token=${hexSecret}` }, { status }));
-      const answer = await action("filesystems:list", { connection, caller: WORKFLOW, parent: { pool: "decomp" } });
+      const answer = await action("filesystems:list", { connection, organization: ORGANIZATION, parent: { pool: "decomp" } });
       expect(answer).toMatchObject({ status: "refused" });
       expect(JSON.stringify(answer)).not.toContain(hexSecret);
       expect(JSON.stringify(answer)).not.toContain(ACCESS_TOKEN);
@@ -201,7 +192,7 @@ describe("filesystem wire-contract edge cases and secret redaction", () => {
 
     // 401 expires the sign-in without leaking LEAK or tokens.
     cloud.maybeEveryCall = Option.some(() => Response.json({ message: `${LEAK} ${hexSecret}` }, { status: 401 }));
-    const expired = await action("filesystems:list", { connection, caller: WORKFLOW, parent: { pool: "decomp" } });
+    const expired = await action("filesystems:list", { connection, organization: ORGANIZATION, parent: { pool: "decomp" } });
     expect(expired).toMatchObject({ status: "refused" });
     expect(JSON.stringify(expired)).not.toContain(hexSecret);
     expect(JSON.stringify(expired)).not.toContain(ACCESS_TOKEN);
@@ -219,12 +210,12 @@ describe("rotating OAuth refresh failure contracts", () => {
     });
 
     cloud.maybeRenewalAnswer = Option.some(() => Response.json({ error: "temporarily_unavailable" }, { status: 503 }));
-    expect(await action("filesystems:list", { connection, caller: WORKFLOW, parent: { pool: "decomp" } })).toMatchObject({ status: "refused" });
+    expect(await action("filesystems:list", { connection, organization: ORGANIZATION, parent: { pool: "decomp" } })).toMatchObject({ status: "refused" });
     expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, status: { _tag: "Connected" } }]);
 
     // Permanent invalid_grant marks the connection expired.
     cloud.maybeRenewalAnswer = Option.some(() => Response.json({ error: "invalid_grant" }, { status: 400 }));
-    const failed = await action("filesystems:list", { connection, caller: WORKFLOW, parent: { pool: "decomp" } });
+    const failed = await action("filesystems:list", { connection, organization: ORGANIZATION, parent: { pool: "decomp" } });
     expect(failed).toMatchObject({ status: "refused" });
     expect(JSON.stringify(failed)).not.toContain(REFRESH_TOKEN);
     expect(await query("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, status: { _tag: "SignInExpired" } }]);

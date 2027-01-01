@@ -18,7 +18,7 @@ export const launchConfigValidator = v.object({
   sealedEnvironment: v.object({ sealed: v.string(), keyVersion: v.number() }),
   size: v.string(),
   network,
-  filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.boolean() })),
+  filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.boolean(), immutableId: v.optional(v.string()) })),
 });
 
 export const findArgs = v.object({ organization: v.string(), worker: v.string() });
@@ -61,8 +61,20 @@ export const acceptReportArgs = v.object({
 });
 export const removeMachineArgs = v.object({ tag, retry: v.optional(v.number()), connection: v.optional(v.string()) });
 export const outputTextArgs = v.object({ output: v.id("_storage") });
-export const freshShareArgs = v.object({ organization: v.string(), connection: v.string(), holder: v.string(), filesystem: v.string(), shareId: v.string() });
-export const recordFreshShareArgs = v.object({ ...freshShareArgs.fields, region: v.string() });
+export const freshShareArgs = v.object({
+  organization: v.string(),
+  connection: v.string(),
+  shareId: v.string(),
+  filesystem: v.optional(v.string()),
+});
+export const recordFreshShareArgs = v.object({
+  organization: v.string(),
+  connection: v.string(),
+  holder: v.string(),
+  filesystem: v.string(),
+  shareId: v.string(),
+  region: v.string(),
+});
 
 export const records = {
   ofTag: makeFunctionReference<"query", Infer<typeof tagArgs>, FoundWorker>("records:ofTag"),
@@ -85,6 +97,6 @@ export const records = {
   /** Answers the text, or null when the file is gone. */
   outputText: makeFunctionReference<"action", Infer<typeof outputTextArgs>, unknown>("records:outputText"),
   recordFreshShare: makeFunctionReference<"mutation", Infer<typeof recordFreshShareArgs>, boolean>("records:recordFreshShare"),
-  /** Answers the region the share was made in, or null when this caller didn't make it. */
+  /** Answers `{ filesystem, region }` of the recorded share, or null when this connection didn't make it. */
   recordedFreshShare: makeFunctionReference<"query", Infer<typeof freshShareArgs>, unknown>("records:recordedFreshShare"),
 };

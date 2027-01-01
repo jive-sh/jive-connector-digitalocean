@@ -51,7 +51,7 @@ export default defineSchema({
         sealedEnvironment: v.object({ sealed: v.string(), keyVersion: v.number() }),
         size: v.string(),
         network,
-        filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.boolean() })),
+        filesystems: v.array(v.object({ filesystem: v.string(), path: v.string(), readOnly: v.boolean(), immutableId: v.optional(v.string()) })),
       }),
     ),
     state: workerState,

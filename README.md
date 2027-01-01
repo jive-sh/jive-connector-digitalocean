@@ -156,6 +156,29 @@ Choose active shares in one region, all reachable from the first share's first V
 and the host and export path DigitalOcean returns for each share. [NFS client support](https://docs.digitalocean.com/products/nfs/how-to/mount/)
 and TCP port 2049 are required for NFSv4.1.
 
+### A share the organization's deploy makes
+
+An organization whose manifest declares a filesystem with `setup.args` (`sizeGib`, at least 50, and `region`) has its
+deploy call `filesystems.setup({ connection, organization, id, sizeGib, region })`, which only the organization's
+deploy runs (`jive-abstract-organization`'s `connectors:runDeploySetup`). It needs `administer` on the `<pool>/<name>`
+in `id` and:
+
+- answers `ready` with the share named `jive-<pool>-<name>` and its `immutableId`, the share's DigitalOcean id, which
+  the organization pins each workflow's binding of the filesystem to;
+- lists the team's shares before making one and again after, so a deploy repeated, retried or run after a lost answer
+  finds the share it made and makes no second;
+- refuses, making nothing, where several shares have that name or the listing fails, where the share is in another
+  region or smaller than declared, or where `WORKER_SCOPED_POOL` names another pool;
+- never resizes, moves or removes a share: a share stays, with its data, after the manifest stops declaring it.
+
+It reads every page of the team's shares (`links.pages.next`) before it decides none has the name. [DigitalOcean's NFS
+reference](https://docs.digitalocean.com/reference/api/reference/nfs/) documents no paging for `GET /v2/nfs`, but its
+[collections page](https://docs.digitalocean.com/reference/api/reference/public-apis/) by default, 20 items at a time.
+The same reference documents no rule that share names are unique, and no idempotency key for `POST /v2/nfs`, so two
+deploys at one moment could each make a share of one name. Each lists the shares again after its POST, and both POSTs
+are done before the later of those listings. So the deploy that looks later sees two shares and refuses, and so does
+every deploy after it, until a person removes one. A second share is never rented without a deploy saying so.
+
 ### Scoped filesystem proof
 
 Use these actions through the installed connection whose `WORKER_SCOPED_POOL` names the test pool. The

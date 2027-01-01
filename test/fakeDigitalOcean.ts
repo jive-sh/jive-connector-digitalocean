@@ -88,6 +88,11 @@ interface Cloud extends Team {
   afterDropletCreate: Pause;
   beforeShareCreate: () => void;
   existingShareReplyStatus: number;
+  /**
+   * Whether a share is made though one of its name is there: DigitalOcean's NFS reference refuses no name, so what it does
+   * with a second one isn't known.
+   */
+  makesSharesOfOneName: boolean;
   /** What reading any share answers, in place of the share. */
   maybeShareReadback: Option.Option<FakeShare>;
   nextId: number;
@@ -114,6 +119,7 @@ const emptyCloud = (): Cloud => ({
   afterDropletCreate: NO_PAUSE,
   beforeShareCreate: () => {},
   existingShareReplyStatus: 409,
+  makesSharesOfOneName: false,
   maybeShareReadback: Option.none(),
   nextId: 1000,
 });
@@ -292,7 +298,9 @@ async function api(request: Request, path: string): Promise<Response> {
     const body = readShare(await request.json());
     cloud.beforeShareCreate();
     const maybeExisting = Arr.findFirst(team.shares, ({ name }) => name === body.name);
-    if (Option.isSome(maybeExisting)) return Response.json({ share: shareJson(maybeExisting.value) }, { status: cloud.existingShareReplyStatus });
+    if (Option.isSome(maybeExisting) && !cloud.makesSharesOfOneName) {
+      return Response.json({ share: shareJson(maybeExisting.value) }, { status: cloud.existingShareReplyStatus });
+    }
     const id = `40000000-0000-4000-8000-${String(cloud.nextId++).padStart(12, "0")}`;
     const share: FakeShare = {
       id,
@@ -309,7 +317,12 @@ async function api(request: Request, path: string): Promise<Response> {
   }
   const maybeRegion = queried(url, "region");
   const isInRegion = (share: FakeShare): boolean => !Option.exists(maybeRegion, (region) => share.region !== region);
-  if (call === "GET /v2/nfs") return Response.json({ shares: team.shares.filter(isInRegion).map(shareJson) });
+  if (call === "GET /v2/nfs") {
+    const inRegion = team.shares.filter(isInRegion);
+    const page = inRegion.slice(offset, offset + perPage);
+    const next = offset + perPage < inRegion.length ? { next: `${url.origin}${path}?page=${counted("page", 1) + 1}` } : {};
+    return Response.json({ shares: page.map(shareJson), links: { pages: next } });
+  }
   const maybeResized = partOf(path, /^\/v2\/nfs\/([^/]+)\/actions$/);
   if (Option.isSome(maybeResized) && method === "POST") {
     const { params } = readResize(await request.json());

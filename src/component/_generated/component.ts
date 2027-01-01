@@ -601,6 +601,41 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      setup: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          id: string;
+          organization: string;
+          region: string;
+          sizeGib: number;
+        },
+        | {
+            resource: {
+              id: string;
+              immutableId: string;
+              name: string;
+              pool: string;
+              region: string;
+              sizeGib: number;
+              state: "creating" | "ready";
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       update: FunctionReference<
         "action",
         "internal",

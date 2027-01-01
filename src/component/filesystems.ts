@@ -1,3 +1,3 @@
 import { connector } from "./connector";
 
-export const { create, get, list, update, remove, resolve, createFresh, getExact, removeExact } = connector.resourceType("filesystem");
+export const { create, get, list, update, remove, resolve, setup, createFresh, getExact, removeExact } = connector.resourceType("filesystem");

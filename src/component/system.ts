@@ -840,6 +840,60 @@ function* resolveFilesystemTarget(input: {
   return { status: "found" as const, share, parts: matched.parts };
 }
 
+type SetUpFilesystem = Refusal | { readonly status: "ready"; readonly resource: FilesystemResource & { readonly immutableId: string } };
+
+/**
+ * A filesystem's deploy-time `setup`: the one share `<pool>/<name>` names or, where there is none, a new one of the size
+ * and in the region the organization's manifest declares. It finds before it makes, and looks again after making, so a
+ * deploy repeated, retried or run after a lost answer finds the share it made and makes no second one. Where it can't
+ * tell which share the id is (several have its name, or the listing fails), it makes nothing and says so. It never
+ * resizes, moves or removes a share.
+ */
+function* setUpFilesystem(input: {
+  readonly credential: SealedCredential;
+  readonly parts: Readonly<Record<string, string>>;
+  readonly reach: ReadonlyArray<string>;
+  readonly maybeScopedPool: Option.Option<string>;
+  readonly sizeGib: number;
+  readonly region: string;
+}): Effect.fn.Return<SetUpFilesystem, DigitalOceanRequestFailed, DigitalOceanApi> {
+  const { credential, reach, maybeScopedPool, sizeGib, region } = input;
+  const parts = partsOf(input.parts);
+  const id = `${parts.pool}/${parts.name}`;
+  if (!reachIncludes(reach, parts.pool)) return refused(`the connection doesn't reach "${parts.pool}"`);
+  if (Option.isSome(maybeScopedPool) && maybeScopedPool.value !== parts.pool) {
+    return refused(`this connector makes filesystems only in the pool ${maybeScopedPool.value}`);
+  }
+  if (!(Number.isInteger(sizeGib) && sizeGib >= MIN_SHARE_GIB)) return refused(`a DigitalOcean share is at least ${MIN_SHARE_GIB} GiB`);
+  const api = yield* DigitalOceanApi;
+  const token = credential.accessToken;
+  const name = shareName(id);
+  const named = (shares: ReadonlyArray<Share>): ReadonlyArray<Share> => shares.filter((share) => share.name === name && share.status !== "DELETED");
+  const several = (count: number): Refusal => refused(`DigitalOcean has ${count} shares named ${name}, so which one is ${id} can't be told`);
+  const answer = (share: Share): SetUpFilesystem => {
+    if (share.status === "FAILED") return refused(`DigitalOcean failed to make the share for ${id}`);
+    if (share.region !== region) return refused(`the share for ${id} is in ${share.region}, not in ${region} as declared, and no share is moved`);
+    if (share.sizeGib < sizeGib) return refused(`the share for ${id} has ${share.sizeGib} GiB, less than the ${sizeGib} GiB declared: grow it with update`);
+    return { status: "ready", resource: { ...filesystemOf(share, parts), immutableId: share.id } };
+  };
+
+  const before = named(yield* api.shares({ token, maybeRegion: Option.none() }));
+  if (before.length > 1) return several(before.length);
+  const maybeFound = Arr.head(before);
+  if (Option.isSome(maybeFound)) return answer(maybeFound.value);
+
+  const maybeVpcId = yield* api.defaultVpc({ token, region });
+  if (Option.isNone(maybeVpcId)) return refused(`${region} has no default VPC network yet, so no share can be made there`);
+  const made = yield* Effect.result(Effect.gen(() => api.createShare({ token, name, region, sizeGib, vpcIds: [maybeVpcId.value], fresh: true })));
+  // The POST may have made the share and lost its answer, or lost a race to another deploy: what is listed now says which.
+  const after = named(yield* api.shares({ token, maybeRegion: Option.none() }));
+  if (after.length > 1) return several(after.length);
+  const maybeListed = Arr.head(after);
+  if (Option.isSome(maybeListed)) return answer(maybeListed.value);
+  if (Result.isFailure(made)) return yield* Effect.fail(made.failure);
+  return made.success.name === name ? answer(made.success) : refused("DigitalOcean did not return a new share with the requested identity");
+}
+
 /** The DigitalOcean system, against its API and OAuth endpoints at the addresses given when a call is made. */
 export function digitalOceanSystem(input: {
   readonly apiUrl: () => string;
@@ -1180,6 +1234,10 @@ export function digitalOceanSystem(input: {
           }),
       },
       filesystem: {
+        setup: ({ token: credential, parts, reach, sizeGib, region }) =>
+          withApi(function* () {
+            return yield* setUpFilesystem({ credential, parts, reach, maybeScopedPool: input.scopedPool(), sizeGib, region });
+          }),
         resolve: ({ token: credential, name }) =>
           withApi(function* () {
             const maybeShare = yield* shareOf({ credential, id: name });

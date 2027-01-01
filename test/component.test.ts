@@ -2646,3 +2646,143 @@ describe("persistent workers and in-place updates", () => {
     ).toMatchObject({ status: "refused" });
   });
 });
+
+describe("a filesystem the organization's deploy sets up", () => {
+  const DECLARED = { sizeGib: 100, region: "atl1" };
+  const setUp = (args: Args = {}) => action("filesystems:setup", { connection, organization: ORGANIZATION, id: MOUNT_ID, ...DECLARED, ...args });
+  const Made = Schema.Struct({ status: Schema.Literal("ready"), resource: Schema.Struct({ immutableId: Schema.String }) });
+  /** The immutable id a `ready` answer names, or a failure that says the answer isn't one. */
+  const madeId = (answer: unknown): string => Schema.decodeUnknownSync(Made)(answer).resource.immutableId;
+  const posts = () => cloud.writes.filter((write) => write === "POST /v2/nfs");
+
+  test("is made once, as declared, and answered with its share's id; a repeated deploy finds it and makes no second one", async () => {
+    const made = await setUp();
+    const resource = { id: MOUNT_ID, pool: "decomp", name: "compiler-cache", sizeGib: 100, region: "atl1", state: "creating" };
+    expect(made).toEqual({ status: "ready", resource: { ...resource, immutableId: first(cloud.shares).id } });
+    expect(cloud.shares).toMatchObject([{ name: "jive-decomp-compiler-cache", region: "atl1", sizeGib: 100, vpcIds: ["vpc-atl1"] }]);
+    for (const state of ["CREATING", "ACTIVE"]) {
+      first(cloud.shares).status = state;
+      expect(madeId(await setUp())).toBe(madeId(made));
+    }
+    expect(cloud.shares).toHaveLength(1);
+    expect(posts()).toEqual(["POST /v2/nfs"]);
+  });
+
+  test("after a lost answer, finds the share the earlier POST made, and makes no second one", async () => {
+    // A share an earlier deploy's POST made, whose answer never reached it.
+    cloud.shares.push({ ...share, sizeGib: 100 });
+    expect(madeId(await setUp())).toBe(share.id);
+    // A POST that fails though the share was made, or that another deploy's POST raced: the share listed after it is answered.
+    cloud.shares = [];
+    cloud.beforeShareCreate = () => {
+      cloud.shares.push({ ...share, sizeGib: 100 });
+    };
+    expect(madeId(await setUp())).toBe(share.id);
+    expect(cloud.shares).toHaveLength(1);
+    expect(posts()).toEqual(["POST /v2/nfs"]);
+  });
+
+  test("a POST that fails and made nothing is refused, and the next deploy makes the share", async () => {
+    cloud.maybeFailing = Option.some("POST /v2/nfs");
+    expect(await setUp()).toMatchObject({ status: "refused" });
+    expect(cloud.shares).toEqual([]);
+    cloud.maybeFailing = Option.none();
+    expect(madeId(await setUp())).toBe(first(cloud.shares).id);
+    expect(cloud.shares).toHaveLength(1);
+  });
+
+  test.each([
+    {
+      name: "several shares have its name",
+      shares: [{ ...share }, { ...share, id: "nfs-2", region: "nyc2" }],
+      reason: "DigitalOcean has 2 shares named jive-decomp-compiler-cache, so which one is decomp/compiler-cache can't be told",
+    },
+    {
+      name: "its share is in another region",
+      shares: [{ ...share, sizeGib: 100, region: "nyc2" }],
+      reason: "the share for decomp/compiler-cache is in nyc2, not in atl1 as declared, and no share is moved",
+    },
+    {
+      name: "its share is smaller than declared",
+      shares: [{ ...share }],
+      reason: "the share for decomp/compiler-cache has 50 GiB, less than the 100 GiB declared: grow it with update",
+    },
+    {
+      name: "DigitalOcean failed to make its share",
+      shares: [{ ...share, sizeGib: 100, status: "FAILED" }],
+      reason: "DigitalOcean failed to make the share for decomp/compiler-cache",
+    },
+  ])("is refused, making or changing nothing, where $name", async ({ shares, reason }) => {
+    cloud.shares.push(...shares);
+    expect(await setUp()).toEqual({ status: "refused", reason });
+    expect(cloud.shares).toEqual(shares);
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test("is refused, making nothing, where the shares can't be listed", async () => {
+    cloud.maybeFailing = Option.some("GET /v2/nfs");
+    expect(await setUp()).toMatchObject({ status: "refused" });
+    expect(cloud.shares).toEqual([]);
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test.each([
+    { name: "without a size", declared: { region: "atl1" } },
+    { name: "without a region", declared: { sizeGib: 100 } },
+  ])("makes nothing $name", async ({ declared }) => {
+    await expect(action("filesystems:setup", { connection, organization: ORGANIZATION, id: MOUNT_ID, ...declared })).rejects.toThrow();
+    expect(cloud.shares).toEqual([]);
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test.each([
+    { name: "smaller than DigitalOcean makes one", args: { sizeGib: 10 }, reason: "a DigitalOcean share is at least 50 GiB" },
+    { name: "in a region with no default VPC", args: { region: "sfo3" }, reason: "sfo3 has no default VPC network yet, so no share can be made there" },
+  ])("is refused, making nothing, $name", async ({ args, reason }) => {
+    expect(await setUp(args)).toEqual({ status: "refused", reason });
+    expect(cloud.shares).toEqual([]);
+    expect(posts()).toEqual([]);
+  });
+
+  test("is refused, asking DigitalOcean nothing, outside the connection's reach", async () => {
+    cloud.apiCredentials.clear();
+    expect(await setUp({ id: "billing/cache" })).toMatchObject({ status: "refused" });
+    expect(cloud.apiCredentials.size).toBe(0);
+    expect(cloud.shares).toEqual([]);
+  });
+
+  test("with a test pool configured, makes shares only in that pool", async () => {
+    process.env["WORKER_SCOPED_POOL"] = "jive-compute-test";
+    expect(await setUp()).toEqual({ status: "refused", reason: "this connector makes filesystems only in the pool jive-compute-test" });
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test("never resizes, moves or removes a share it finds", async () => {
+    cloud.shares.push({ ...share, sizeGib: 200 });
+    expect(madeId(await setUp())).toBe(share.id);
+    expect(cloud.shares).toEqual([{ ...share, sizeGib: 200 }]);
+    expect(cloud.writes).toEqual([]);
+  });
+
+  test("reads every page of the team's shares before it decides the share is missing", async () => {
+    const others = Arr.makeBy(250, (index) => ({ ...share, id: `other-${index}`, name: `jive-decomp-other-${index}` }));
+    cloud.shares.push(...others, { ...share, sizeGib: 100 });
+    expect(madeId(await setUp())).toBe(share.id);
+    expect(posts()).toEqual([]);
+  });
+
+  test("where DigitalOcean makes a second share of one name for two deploys at one moment, the later to look says so", async () => {
+    // Another deploy's POST lands between this one's listing and its own POST, and DigitalOcean makes both shares.
+    cloud.makesSharesOfOneName = true;
+    cloud.beforeShareCreate = () => {
+      cloud.beforeShareCreate = () => {};
+      cloud.shares.push({ ...share, sizeGib: 100 });
+    };
+    const twice = "DigitalOcean has 2 shares named jive-decomp-compiler-cache, so which one is decomp/compiler-cache can't be told";
+    expect(await setUp()).toEqual({ status: "refused", reason: twice });
+    expect(cloud.shares).toHaveLength(2);
+    // Every later deploy says so too, and makes nothing more, until a person removes one of them.
+    expect(await setUp()).toEqual({ status: "refused", reason: twice });
+    expect(posts()).toEqual(["POST /v2/nfs"]);
+  });
+});

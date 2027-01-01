@@ -15,6 +15,8 @@ export const DIGITALOCEAN_API_URL = "https://api.digitalocean.com/v2";
 
 /** DigitalOcean answers at most this many items a page; a longer list is paged. */
 const PER_PAGE = 200;
+/** The most pages of shares read, 20,000 shares: far past what a team rents. */
+const MAX_SHARE_PAGES = 100;
 
 const AccountReply = Schema.Struct({ account: Schema.Struct({ team: Schema.Struct({ uuid: Schema.String, name: Schema.String }) }) });
 const SizesReply = Schema.Struct({
@@ -65,7 +67,13 @@ const ShareShape = Schema.Struct({
   vpc_ids: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
 });
 const ShareReply = Schema.Struct({ share: ShareShape });
-const SharesReply = Schema.Struct({ shares: Schema.Array(ShareShape) });
+/** A page of shares, and where the next one is, where DigitalOcean pages the list. */
+const SharesReply = Schema.Struct({
+  shares: Schema.Array(ShareShape),
+  links: Schema.OptionFromOptionalKey(
+    Schema.Struct({ pages: Schema.OptionFromOptionalKey(Schema.Struct({ next: Schema.OptionFromOptionalKey(Schema.String) })) }),
+  ),
+});
 const Ignored = Schema.Unknown;
 
 const dropletOf = (d: typeof DropletShape.Type): Droplet => ({
@@ -333,10 +341,29 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     return Option.map(maybeFound, ({ share }) => shareOf(share));
   }
 
+  /**
+   * Every share, page by page: DigitalOcean's NFS reference documents no paging for this list, but its collections page
+   * by default, so each `links.pages.next` is followed. A list longer than it can read fails, since a share on a page
+   * not read would look missing.
+   */
   *shares({ token, maybeRegion }: Parameters<IDigitalOceanApi["shares"]>[0]) {
-    const query = Option.match(maybeRegion, { onNone: () => "", onSome: (region) => `?region=${encodeURIComponent(region)}` });
-    const { shares } = yield* this.required({ ...ANY_SUCCESS, token, purpose: "list shares", request: this.get(`/nfs${query}`), schema: SharesReply });
-    return shares.map(shareOf);
+    const inRegion = Option.match(maybeRegion, { onNone: () => "", onSome: (region) => `&region=${encodeURIComponent(region)}` });
+    const result: Share[] = [];
+    for (let page = 1; page <= MAX_SHARE_PAGES; page++) {
+      const { shares, links } = yield* this.required({
+        ...ANY_SUCCESS,
+        token,
+        purpose: "list shares",
+        request: this.get(`/nfs?per_page=${PER_PAGE}&page=${page}${inRegion}`),
+        schema: SharesReply,
+      });
+      result.push(...shares.map(shareOf));
+      const maybeNext = pipe(links, Option.flatMap(({ pages }) => pages), Option.flatMap(({ next }) => next));
+      if (Option.isNone(maybeNext)) return result;
+    }
+    return yield* Effect.fail(
+      new DigitalOceanRequestFailed({ purpose: "list shares", detail: `the list is longer than ${MAX_SHARE_PAGES} pages`, kind: "final" }),
+    );
   }
 
   *resizeShare({ token, id, region, sizeGib }: { readonly token: string; readonly id: string; readonly region: string; readonly sizeGib: number }) {

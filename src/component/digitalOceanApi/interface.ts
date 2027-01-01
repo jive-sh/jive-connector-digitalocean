@@ -45,6 +45,7 @@ export interface Droplet {
   readonly tags: ReadonlyArray<string>;
   readonly region: string;
   readonly maybeVpcId: Option.Option<string>;
+  readonly maybeCreatedAt: Option.Option<number>;
 }
 
 /** One rule of a Cloud Firewall, in DigitalOcean's own shape. */
@@ -60,6 +61,7 @@ export interface Firewall {
   readonly name: string;
   readonly tags: ReadonlyArray<string>;
   readonly dropletIds: ReadonlyArray<number>;
+  readonly maybeCreatedAt: Option.Option<number>;
 }
 
 /** A network file share. Its host and mount path are there once it is active. */

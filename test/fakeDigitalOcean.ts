@@ -90,6 +90,10 @@ interface Cloud extends Team {
   existingShareReplyStatus: number;
   /** What reading any share answers, in place of the share. */
   maybeShareReadback: Option.Option<FakeShare>;
+  /** Caps items per page in list responses to test multi-page `links.pages.next` traversal. */
+  maybePageLimit: Option.Option<number>;
+  /** Overrides `links.pages.next` on list responses to test off-origin or cyclic link rejection. */
+  maybeOverrideNextLink: Option.Option<string>;
   nextId: number;
 }
 
@@ -115,6 +119,8 @@ const emptyCloud = (): Cloud => ({
   beforeShareCreate: () => {},
   existingShareReplyStatus: 409,
   maybeShareReadback: Option.none(),
+  maybePageLimit: Option.none(),
+  maybeOverrideNextLink: Option.none(),
   nextId: 1000,
 });
 
@@ -208,12 +214,23 @@ async function api(request: Request, path: string): Promise<Response> {
   if (isFailing(call)) return Response.json({ message: `${LEAK}${cloud.failingSecret}` }, { status: 500 });
   const url = new URL(request.url);
   const counted = (name: string, otherwise: number): number => Option.match(queried(url, name), { onNone: () => otherwise, onSome: Number });
-  const perPage = counted("per_page", 200);
-  const offset = (counted("page", 1) - 1) * perPage;
+  const pageNumber = counted("page", 1);
+  const requestedPerPage = counted("per_page", 200);
+  const perPage = Option.match(cloud.maybePageLimit, { onNone: () => requestedPerPage, onSome: (limit) => Math.min(requestedPerPage, limit) });
+  const offset = (pageNumber - 1) * perPage;
+  const pagedLinks = (total: number) => {
+    if (Option.isSome(cloud.maybeOverrideNextLink)) return { pages: { next: cloud.maybeOverrideNextLink.value } };
+    if (offset + perPage < total) {
+      const next = new URL(url.href);
+      next.searchParams.set("page", String(pageNumber + 1));
+      return { pages: { next: next.href } };
+    }
+    return {};
+  };
   if (call === "GET /v2/account")
     return Response.json({ account: { team: otherTeam ? { uuid: "team-other-uuid", name: "Acme Labs" } : { uuid: cloud.reportedTeamId, name: "Acme" } } });
-  if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES });
-  if (call === "GET /v2/vpcs") return Response.json({ vpcs: VPCS });
+  if (call === "GET /v2/sizes") return Response.json({ sizes: SIZES.slice(offset, offset + perPage), links: pagedLinks(SIZES.length) });
+  if (call === "GET /v2/vpcs") return Response.json({ vpcs: VPCS.slice(offset, offset + perPage), links: pagedLinks(VPCS.length) });
   if (call === "POST /v2/droplets") {
     const body = readDroplet(await request.json());
     await cloud.beforeDropletCreate();
@@ -237,7 +254,7 @@ async function api(request: Request, path: string): Promise<Response> {
     if (Option.isSome(maybeTag)) cloud.dropletQueries.push(maybeTag.value);
     await cloud.beforeDropletList();
     const matching = team.droplets.filter(({ tags }) => !Option.exists(maybeTag, (tag) => !tags.includes(tag)));
-    return Response.json({ droplets: matching.slice(offset, offset + perPage).map(dropletJson) });
+    return Response.json({ droplets: matching.slice(offset, offset + perPage).map(dropletJson), links: pagedLinks(matching.length) });
   }
   const maybeDropletId = partOf(path, /^\/v2\/droplets\/(\d+)$/);
   if (Option.isSome(maybeDropletId)) {
@@ -280,7 +297,7 @@ async function api(request: Request, path: string): Promise<Response> {
   }
   if (call === "GET /v2/firewalls") {
     const page = team.firewalls.slice(offset, offset + perPage);
-    return Response.json({ firewalls: page.map(firewallJson) });
+    return Response.json({ firewalls: page.map(firewallJson), links: pagedLinks(team.firewalls.length) });
   }
   const maybeFirewallId = partOf(path, /^\/v2\/firewalls\/([^/]+)$/);
   if (Option.isSome(maybeFirewallId) && method === "DELETE") {
@@ -309,7 +326,10 @@ async function api(request: Request, path: string): Promise<Response> {
   }
   const maybeRegion = queried(url, "region");
   const isInRegion = (share: FakeShare): boolean => !Option.exists(maybeRegion, (region) => share.region !== region);
-  if (call === "GET /v2/nfs") return Response.json({ shares: team.shares.filter(isInRegion).map(shareJson) });
+  if (call === "GET /v2/nfs") {
+    const matching = team.shares.filter(isInRegion);
+    return Response.json({ shares: matching.slice(offset, offset + perPage).map(shareJson), links: pagedLinks(matching.length) });
+  }
   const maybeResized = partOf(path, /^\/v2\/nfs\/([^/]+)\/actions$/);
   if (Option.isSome(maybeResized) && method === "POST") {
     const { params } = readResize(await request.json());

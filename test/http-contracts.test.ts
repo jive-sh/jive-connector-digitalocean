@@ -1,10 +1,10 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
-import { Array as Arr, Effect, Option, Schema, pipe } from "effect";
+import { Array as Arr, Effect, Option, Result, Schema, pipe } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { EVERY_RESOURCE_TYPE } from "../src/component/credential";
-import { digitalOceanApiLayer } from "../src/component/digitalOceanApi/impl";
+import { MAX_LIST_PAGES, digitalOceanApiLayer } from "../src/component/digitalOceanApi/impl";
 import { DigitalOceanApi } from "../src/component/digitalOceanApi/interface";
 import schema from "../src/component/schema";
 import { ACCESS_TOKEN, CODE, LEAK, REDIRECT_URI, REFRESH_TOKEN, VERIFIER, cloud, resetCloud, serveDigitalOcean } from "./fakeDigitalOcean";
@@ -125,6 +125,185 @@ describe("multi-page (>200 items) droplet and firewall pagination", () => {
       }),
     );
     expect(onePageFirewalls).toHaveLength(200);
+  });
+
+  test("follows links.pages.next across small pages for droplets, firewalls, and shares", async () => {
+    cloud.maybePageLimit = Option.some(2);
+    for (let i = 0; i < 5; i += 1) {
+      cloud.droplets.push({
+        id: 3000 + i,
+        name: `small-worker-${i}`,
+        region: "atl1",
+        size: "s-2vcpu-4gb",
+        image: "docker-20-04",
+        tags: ["jive-worker", "small-page-tag"],
+        userData: "",
+        maybeVpcId: Option.some("vpc-atl1"),
+        status: "active",
+      });
+      cloud.firewalls.push({
+        id: `fw-small-${i}`,
+        name: `fw-small-${i}`,
+        dropletIds: [],
+        tags: ["small-page-tag"],
+        inbound: [],
+        outbound: [],
+      });
+      cloud.shares.push({
+        id: `share-small-${i}`,
+        name: `jive-decomp-share-${i}`,
+        region: "atl1",
+        sizeGib: 50,
+        status: "ACTIVE",
+        maybeHost: Option.some("10.10.0.5"),
+        mountPath: `/team/share-${i}`,
+        vpcIds: ["vpc-atl1"],
+      });
+    }
+
+    const layer = digitalOceanApiLayer(`${server.url.origin}/v2`);
+    const runApi = <A>(program: Effect.Effect<A, unknown, DigitalOceanApi>) =>
+      Effect.runPromise(pipe(program, Effect.provide(layer), Effect.provide(FetchHttpClient.layer)));
+
+    const droplets = await runApi(
+      Effect.gen(function* () {
+        return yield* (yield* DigitalOceanApi).dropletsTagged({ token: ACCESS_TOKEN, tag: "small-page-tag", allPages: true });
+      }),
+    );
+    expect(droplets.map(({ name }) => name)).toEqual(["small-worker-0", "small-worker-1", "small-worker-2", "small-worker-3", "small-worker-4"]);
+
+    const firewalls = await runApi(
+      Effect.gen(function* () {
+        return yield* (yield* DigitalOceanApi).firewalls({ token: ACCESS_TOKEN, allPages: true });
+      }),
+    );
+    expect(firewalls.map(({ id }) => id)).toEqual(["fw-small-0", "fw-small-1", "fw-small-2", "fw-small-3", "fw-small-4"]);
+
+    const shares = await runApi(
+      Effect.gen(function* () {
+        return yield* (yield* DigitalOceanApi).shares({ token: ACCESS_TOKEN, maybeRegion: Option.none() });
+      }),
+    );
+    expect(shares.map(({ id }) => id)).toEqual(["share-small-0", "share-small-1", "share-small-2", "share-small-3", "share-small-4"]);
+  });
+
+  test("rejects off-origin, credentialed, wrong-path, and cyclic links.pages.next URLs without following them", async () => {
+    cloud.droplets.push({
+      id: 4001,
+      name: "worker-guard",
+      region: "atl1",
+      size: "s-2vcpu-4gb",
+      image: "docker-20-04",
+      tags: ["guard-tag"],
+      userData: "",
+      maybeVpcId: Option.some("vpc-atl1"),
+      status: "active",
+    });
+    cloud.firewalls.push({
+      id: "fw-guard-1",
+      name: "fw-guard-1",
+      dropletIds: [],
+      tags: ["guard-tag"],
+      inbound: [],
+      outbound: [],
+    });
+
+    const layer = digitalOceanApiLayer(`${server.url.origin}/v2`);
+    const runApi = <A>(program: Effect.Effect<A, unknown, DigitalOceanApi>) =>
+      Effect.runPromise(pipe(program, Effect.provide(layer), Effect.provide(FetchHttpClient.layer)));
+
+    for (const badNext of [
+      "https://evil.example/v2/droplets?page=2",
+      "http://127.0.0.1:1/v2/droplets?page=2",
+      `${server.url.origin.replace("http://", "http://user:pass@")}/v2/droplets?page=2`,
+      `${server.url.origin}/oauth/token?page=2`,
+      `${server.url.origin}/v2/../oauth/token`,
+      "not-a-url",
+    ]) {
+      cloud.requests = 0;
+      cloud.maybeOverrideNextLink = Option.some(badNext);
+      const dropletOutcome = await runApi(
+        Effect.result(
+          Effect.gen(function* () {
+            return yield* (yield* DigitalOceanApi).dropletsTagged({ token: ACCESS_TOKEN, tag: "guard-tag", allPages: true });
+          }),
+        ),
+      );
+      expect(Result.isFailure(dropletOutcome)).toBe(true);
+      if (Result.isFailure(dropletOutcome)) expect(dropletOutcome.failure.message).toContain("outside DigitalOcean's API");
+      expect(cloud.requests).toBe(1);
+
+      cloud.requests = 0;
+      const firewallOutcome = await runApi(
+        Effect.result(
+          Effect.gen(function* () {
+            return yield* (yield* DigitalOceanApi).firewalls({ token: ACCESS_TOKEN, allPages: true });
+          }),
+        ),
+      );
+      expect(Result.isFailure(firewallOutcome)).toBe(true);
+      if (Result.isFailure(firewallOutcome)) expect(firewallOutcome.failure.message).toContain("outside DigitalOcean's API");
+      expect(cloud.requests).toBe(1);
+    }
+
+    // Cyclic link pointing back to page 1 fails without looping.
+    cloud.requests = 0;
+    cloud.maybeOverrideNextLink = Option.some(`${server.url.origin}/v2/firewalls?per_page=200&page=1`);
+    const cyclicOutcome = await runApi(
+      Effect.result(
+        Effect.gen(function* () {
+          return yield* (yield* DigitalOceanApi).firewalls({ token: ACCESS_TOKEN, allPages: true });
+        }),
+      ),
+    );
+    expect(Result.isFailure(cyclicOutcome)).toBe(true);
+    if (Result.isFailure(cyclicOutcome)) expect(cyclicOutcome.failure.message).toContain("repeated a page");
+    expect(cloud.requests).toBe(1);
+  });
+
+  test("enforces the MAX_LIST_PAGES guard cleanly on paginated reads", async () => {
+    cloud.maybePageLimit = Option.some(1);
+    for (let i = 0; i < MAX_LIST_PAGES; i += 1) {
+      cloud.firewalls.push({
+        id: `fw-limit-${i}`,
+        name: `fw-limit-${i}`,
+        dropletIds: [],
+        tags: ["limit-tag"],
+        inbound: [],
+        outbound: [],
+      });
+    }
+
+    const layer = digitalOceanApiLayer(`${server.url.origin}/v2`);
+    const runApi = <A>(program: Effect.Effect<A, unknown, DigitalOceanApi>) =>
+      Effect.runPromise(pipe(program, Effect.provide(layer), Effect.provide(FetchHttpClient.layer)));
+
+    const exactLimit = await runApi(
+      Effect.gen(function* () {
+        return yield* (yield* DigitalOceanApi).firewalls({ token: ACCESS_TOKEN, allPages: true });
+      }),
+    );
+    expect(exactLimit).toHaveLength(MAX_LIST_PAGES);
+
+    cloud.firewalls.push({
+      id: `fw-limit-${MAX_LIST_PAGES}`,
+      name: `fw-limit-${MAX_LIST_PAGES}`,
+      dropletIds: [],
+      tags: ["limit-tag"],
+      inbound: [],
+      outbound: [],
+    });
+    cloud.requests = 0;
+    const overLimit = await runApi(
+      Effect.result(
+        Effect.gen(function* () {
+          return yield* (yield* DigitalOceanApi).firewalls({ token: ACCESS_TOKEN, allPages: true });
+        }),
+      ),
+    );
+    expect(Result.isFailure(overLimit)).toBe(true);
+    if (Result.isFailure(overLimit)) expect(overLimit.failure.message).toContain(`exceeded ${MAX_LIST_PAGES} pages`);
+    expect(cloud.requests).toBe(MAX_LIST_PAGES);
   });
 });
 

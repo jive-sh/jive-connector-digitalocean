@@ -442,10 +442,7 @@ function* findWorker(
   if (Option.exists(maybeBoundPool, (pool) => !isWorkerIn(pool, worker))) {
     return refused("the worker ID must name a worker in the bound pool");
   }
-  const maybeRecord = Option.map(
-    Option.fromNullOr(yield* run(() => ctx.runQuery(records.find, { organization, worker }))),
-    workerRecordOf,
-  );
+  const maybeRecord = Option.map(Option.fromNullOr(yield* run(() => ctx.runQuery(records.find, { organization, worker }))), workerRecordOf);
   if (Option.isNone(maybeRecord)) return { status: "missing" };
   const record = maybeRecord.value;
   const exactConnection = Option.isSome(maybeBoundPool) || Option.isSome(record.maybeConnection);
@@ -810,10 +807,7 @@ function* shareOf({
   return Arr.findFirst(shares, ({ name }) => name === shareName(id));
 }
 
-type ResolvedFilesystemTarget =
-  | { readonly status: "missing" }
-  | Refusal
-  | { readonly status: "found"; readonly share: Share; readonly parts: FilesystemParts };
+type ResolvedFilesystemTarget = { readonly status: "missing" } | Refusal | { readonly status: "found"; readonly share: Share; readonly parts: FilesystemParts };
 
 /**
  * Resolves a filesystem target given either a canonical `<pool>/<name>` ID or a DigitalOcean NFS share UUID,

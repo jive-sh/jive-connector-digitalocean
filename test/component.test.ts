@@ -1272,37 +1272,38 @@ describe("workers bound to a named pool", () => {
   test.each(["beforeTagCreate", "beforeDropletCreate"])(
     "a stop during %s waits for the last attachment and cleans up on the original connection",
     async (stage) => {
-    const original = await sharedConnection();
-    const access = { ...binding(), connection: original };
-    const gate = pauseRequest();
-    cloud[stage] = gate.pause;
-    const start = action("workers:createBound", { ...access, spec: SPEC });
-    try {
-      await gate.arrived;
-      expect(await action("workers:removeBound", { ...access, worker })).toMatchObject({
-        status: "refused",
-        reason: expect.stringContaining("removal is queued"),
-      });
-      const pending = first(await workers());
-      expect(pending).toMatchObject({ state: "failed", provisioning: true, maybeMachineRemovedAt: Option.none(), maybeDropletId: Option.none() });
-      await action("records:removeMachine", { tag: pending.tag, connection: original });
-      expect(cloud.writes.some((call) => call.startsWith("DELETE"))).toBe(false);
-      cloud.apiCredentials.clear();
-    } finally {
-      gate.release();
-    }
-    expect(await start).toMatchObject({ status: "refused" });
-    await t.finishAllScheduledFunctions(() => {});
-    const ended = first(await workers());
-    expect(ended).toMatchObject({ maybeConnection: Option.some(original), state: "failed", maybeMachineRemovedAt: Option.some(expect.any(Number)) });
-    expect(Option.isSome(ended.maybeFirewallId)).toBe(true);
-    if (stage === "beforeDropletCreate") expect(Option.isSome(ended.maybeDropletId)).toBe(true);
-    else expect(cloud.writes).not.toContain("POST /v2/droplets");
-    expect([...cloud.apiCredentials]).toEqual(["shared"]);
-    expect(cloud.droplets).toEqual([]);
-    expect(cloud.firewalls).toEqual([]);
-    expect(cloud.tags).toEqual([]);
-  });
+      const original = await sharedConnection();
+      const access = { ...binding(), connection: original };
+      const gate = pauseRequest();
+      cloud[stage] = gate.pause;
+      const start = action("workers:createBound", { ...access, spec: SPEC });
+      try {
+        await gate.arrived;
+        expect(await action("workers:removeBound", { ...access, worker })).toMatchObject({
+          status: "refused",
+          reason: expect.stringContaining("removal is queued"),
+        });
+        const pending = first(await workers());
+        expect(pending).toMatchObject({ state: "failed", provisioning: true, maybeMachineRemovedAt: Option.none(), maybeDropletId: Option.none() });
+        await action("records:removeMachine", { tag: pending.tag, connection: original });
+        expect(cloud.writes.some((call) => call.startsWith("DELETE"))).toBe(false);
+        cloud.apiCredentials.clear();
+      } finally {
+        gate.release();
+      }
+      expect(await start).toMatchObject({ status: "refused" });
+      await t.finishAllScheduledFunctions(() => {});
+      const ended = first(await workers());
+      expect(ended).toMatchObject({ maybeConnection: Option.some(original), state: "failed", maybeMachineRemovedAt: Option.some(expect.any(Number)) });
+      expect(Option.isSome(ended.maybeFirewallId)).toBe(true);
+      if (stage === "beforeDropletCreate") expect(Option.isSome(ended.maybeDropletId)).toBe(true);
+      else expect(cloud.writes).not.toContain("POST /v2/droplets");
+      expect([...cloud.apiCredentials]).toEqual(["shared"]);
+      expect(cloud.droplets).toEqual([]);
+      expect(cloud.firewalls).toEqual([]);
+      expect(cloud.tags).toEqual([]);
+    },
+  );
 
   test("an accepted report before attachment keeps its result and schedules removal on attachment", async () => {
     const gate = pauseRequest();

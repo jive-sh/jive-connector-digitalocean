@@ -1953,6 +1953,7 @@ describe("filesystems", () => {
     const shareUuid = "40000000-0000-4000-8000-000000001001";
     const outOfReachUuid = "40000000-0000-4000-8000-000000001002";
     const unmanagedUuid = "40000000-0000-4000-8000-000000001003";
+    const missingUuid = "40000000-0000-4000-8000-999999999999";
     cloud.shares.push(
       { ...share, id: shareUuid },
       { ...share, id: outOfReachUuid, name: "jive-billing-secret" },
@@ -1964,9 +1965,7 @@ describe("filesystems", () => {
       status: "found",
       resource: { id: MOUNT_ID, pool: "decomp", name: "compiler-cache", sizeGib: 50, region: "atl1", state: "ready" },
     });
-    expect(
-      await action("filesystems:get", { connection, organization: ORGANIZATION, id: "40000000-0000-4000-8000-999999999999" }),
-    ).toEqual({ status: "missing" });
+    expect(await action("filesystems:get", { connection, organization: ORGANIZATION, id: missingUuid })).toEqual({ status: "missing" });
     expect(await action("filesystems:update", { connection, organization: ORGANIZATION, id: shareUuid, changes: { sizeGib: 50 } })).toMatchObject({
       status: "ready",
       resource: { id: MOUNT_ID, sizeGib: 50 },

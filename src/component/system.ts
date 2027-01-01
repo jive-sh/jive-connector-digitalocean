@@ -370,12 +370,12 @@ function* mountedFilesystems(input: {
     readonly maybeImmutableId: Option.Option<string>;
   }> = [];
   const checks: Array<{ readonly resourceType: string; readonly reach: string }> = [];
-  for (const { filesystem, path, readOnly = false, immutableId } of requestedFilesystems) {
+  for (const { filesystem, path, readOnly = false, ...mount } of requestedFilesystems) {
     const maybeParsed = compute.resourceTypes.filesystem.id.parseId(filesystem);
     if (Option.isNone(maybeParsed)) return refused(`"${filesystem}" is no filesystem id`);
     const parsed = maybeParsed.value;
     if (!reachIncludes(reach, parsed.reach)) return refused(`the connection doesn't reach "${parsed.reach}"`);
-    const maybeImmutableId = Option.fromUndefinedOr(immutableId);
+    const maybeImmutableId = Option.fromUndefinedOr(mount.immutableId);
     if (Option.exists(maybeImmutableId, (value) => value.trim().length === 0)) {
       return refused(`immutableId for ${parsed.id} must be non-empty`);
     }
@@ -406,7 +406,7 @@ function* mountedFilesystems(input: {
       if (Option.isNone(maybeShareParts) || !reachIncludes(reach, maybeShareParts.value.pool)) {
         return refused(`the DigitalOcean share ${share.id} does not belong to a pool this connection reaches`);
       }
-      if (Option.exists(maybeScope, (scope) => maybeShareParts.value.pool !== scope.pool)) {
+      if (Option.isSome(maybeScope) && maybeShareParts.value.pool !== maybeScope.value.pool) {
         return refused(`workers in ${maybeScope.value.pool} may mount only filesystems in that pool`);
       }
     }
@@ -526,11 +526,11 @@ function* createWorker(
     sealedEnvironment,
     size: maybeSize.value.slug,
     network: spec.network,
-    filesystems: spec.filesystems.map(({ filesystem, path, readOnly = false, immutableId }) => ({
+    filesystems: spec.filesystems.map(({ filesystem, path, readOnly = false, ...mount }) => ({
       filesystem,
       path,
       readOnly,
-      ...Option.match(Option.fromUndefinedOr(immutableId), { onNone: () => ({}), onSome: (value) => ({ immutableId: value }) }),
+      ...Option.match(Option.fromUndefinedOr(mount.immutableId), { onNone: () => ({}), onSome: (value) => ({ immutableId: value }) }),
     })),
   };
   const maybeInserted = yield* runForText(() =>
@@ -888,12 +888,7 @@ export function digitalOceanSystem(input: {
   });
   type Call = SystemCall<SealedCredential>;
   type ShareTarget = Call & { readonly id: string; readonly shareId: string; readonly parts: Readonly<Record<string, string>> };
-  const receiptFor = ({
-    organization,
-    connection,
-    id,
-    shareId,
-  }: Pick<ShareTarget, "organization" | "connection" | "id" | "shareId">): FreshShareReceipt => ({
+  const receiptFor = ({ organization, connection, id, shareId }: Pick<ShareTarget, "organization" | "connection" | "id" | "shareId">): FreshShareReceipt => ({
     organization,
     connection,
     holder: organization,

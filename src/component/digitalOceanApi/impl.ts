@@ -15,6 +15,50 @@ export const DIGITALOCEAN_API_URL = "https://api.digitalocean.com/v2";
 
 /** DigitalOcean answers at most this many items a page; a longer list is paged. */
 const PER_PAGE = 200;
+/** Maximum number of pages followed on a single list call to prevent unbounded loops. */
+export const MAX_LIST_PAGES = 50;
+
+const PageLinks = Schema.Struct({ next: Schema.OptionFromOptionalNullOr(Schema.String) });
+const Links = Schema.Struct({ pages: Schema.OptionFromOptionalNullOr(PageLinks) });
+type PaginationLinks = typeof Links.Type;
+
+const parseTimestampMs = (iso: string): Option.Option<number> => {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? Option.some(parsed) : Option.none();
+};
+
+const parseUrl = (href: string): Option.Option<URL> => {
+  try {
+    return Option.some(new URL(href));
+  } catch {
+    return Option.none();
+  }
+};
+
+const normalizedBasePath = (pathname: string): string => {
+  const trimmed = pathname.replace(/\/+$/, "");
+  return trimmed === "" ? "/" : `${trimmed}/`;
+};
+
+const sameOriginNextUrl = ({ baseUrl, nextHref }: { readonly baseUrl: URL; readonly nextHref: string }): Option.Option<URL> =>
+  pipe(
+    parseUrl(nextHref),
+    Option.filter(
+      (nextUrl) =>
+        nextUrl.origin === baseUrl.origin &&
+        nextUrl.username === "" &&
+        nextUrl.password === "" &&
+        (nextUrl.pathname === baseUrl.pathname || nextUrl.pathname.startsWith(normalizedBasePath(baseUrl.pathname))),
+    ),
+  );
+
+const nextLinkOf = (maybeLinks: Option.Option<PaginationLinks>): Option.Option<string> =>
+  pipe(
+    maybeLinks,
+    Option.flatMap((links) => links.pages),
+    Option.flatMap((pages) => pages.next),
+    Option.filter((href) => href.trim().length > 0),
+  );
 
 const AccountReply = Schema.Struct({ account: Schema.Struct({ team: Schema.Struct({ uuid: Schema.String, name: Schema.String }) }) });
 const SizesReply = Schema.Struct({
@@ -28,8 +72,12 @@ const SizesReply = Schema.Struct({
       available: Schema.Boolean,
     }),
   ),
+  links: Schema.OptionFromOptionalNullOr(Links),
 });
-const VpcsReply = Schema.Struct({ vpcs: Schema.Array(Schema.Struct({ id: Schema.String, region: Schema.String, default: Schema.Boolean })) });
+const VpcsReply = Schema.Struct({
+  vpcs: Schema.Array(Schema.Struct({ id: Schema.String, region: Schema.String, default: Schema.Boolean })),
+  links: Schema.OptionFromOptionalNullOr(Links),
+});
 const DropletShape = Schema.Struct({
   id: Schema.Number,
   name: Schema.String,
@@ -37,23 +85,26 @@ const DropletShape = Schema.Struct({
   tags: Schema.Array(Schema.String),
   region: Schema.Struct({ slug: Schema.String }),
   vpc_uuid: Schema.OptionFromOptionalNullOr(Schema.String),
+  created_at: Schema.OptionFromOptionalNullOr(Schema.String),
 });
 const DropletReply = Schema.Struct({ droplet: DropletShape });
-const DropletsReply = Schema.Struct({ droplets: Schema.Array(DropletShape) });
+const DropletsReply = Schema.Struct({ droplets: Schema.Array(DropletShape), links: Schema.OptionFromOptionalNullOr(Links) });
 const FirewallShape = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   droplet_ids: Schema.OptionFromNullOr(Schema.Array(Schema.Number)),
   tags: Schema.OptionFromOptionalNullOr(Schema.Array(Schema.String)),
+  created_at: Schema.OptionFromOptionalNullOr(Schema.String),
 });
 const firewallOf = (firewall: typeof FirewallShape.Type): Firewall => ({
   id: firewall.id,
   name: firewall.name,
   tags: Option.getOrElse(firewall.tags, () => []),
   dropletIds: Option.getOrElse(firewall.droplet_ids, () => []),
+  maybeCreatedAt: Option.flatMap(firewall.created_at, parseTimestampMs),
 });
 const FirewallReply = Schema.Struct({ firewall: FirewallShape });
-const FirewallsReply = Schema.Struct({ firewalls: Schema.Array(FirewallShape) });
+const FirewallsReply = Schema.Struct({ firewalls: Schema.Array(FirewallShape), links: Schema.OptionFromOptionalNullOr(Links) });
 const ShareShape = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
@@ -65,7 +116,7 @@ const ShareShape = Schema.Struct({
   vpc_ids: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
 });
 const ShareReply = Schema.Struct({ share: ShareShape });
-const SharesReply = Schema.Struct({ shares: Schema.Array(ShareShape) });
+const SharesReply = Schema.Struct({ shares: Schema.Array(ShareShape), links: Schema.OptionFromOptionalNullOr(Links) });
 const Ignored = Schema.Unknown;
 
 const dropletOf = (d: typeof DropletShape.Type): Droplet => ({
@@ -75,6 +126,7 @@ const dropletOf = (d: typeof DropletShape.Type): Droplet => ({
   tags: d.tags,
   region: d.region.slug,
   maybeVpcId: d.vpc_uuid,
+  maybeCreatedAt: Option.flatMap(d.created_at, parseTimestampMs),
 });
 const shareOf = (s: typeof ShareShape.Type): Share => ({
   id: s.id,
@@ -186,6 +238,46 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
     return HttpClientRequest.delete(`${this.url}${path}`);
   }
 
+  private *listPages<A, B>(input: {
+    readonly token: string;
+    readonly purpose: string;
+    readonly path: string;
+    readonly schema: Schema.Codec<A, unknown>;
+    readonly itemsOf: (reply: A) => ReadonlyArray<B>;
+    readonly linksOf: (reply: A) => Option.Option<PaginationLinks>;
+    readonly allPages: boolean;
+  }): Effect.fn.Return<ReadonlyArray<B>, DigitalOceanRequestFailed> {
+    const failed = (detail: string) => new DigitalOceanRequestFailed({ purpose: input.purpose, detail, kind: "final" });
+    const maybeBaseUrl = parseUrl(this.url);
+    if (Option.isNone(maybeBaseUrl)) return yield* Effect.fail(failed("DigitalOcean API URL is invalid"));
+    const maybeFirstUrl = parseUrl(`${this.url}${input.path}`);
+    if (Option.isNone(maybeFirstUrl)) return yield* Effect.fail(failed("DigitalOcean API request URL is invalid"));
+    const baseUrl = maybeBaseUrl.value;
+    const result: Array<B> = [];
+    const seen = new Set<string>();
+    let currentUrl = maybeFirstUrl.value.href;
+    for (let page = 1; ; page++) {
+      seen.add(currentUrl);
+      const reply = yield* this.required({
+        ...ANY_SUCCESS,
+        token: input.token,
+        purpose: input.purpose,
+        request: HttpClientRequest.get(currentUrl),
+        schema: input.schema,
+      });
+      result.push(...input.itemsOf(reply));
+      if (!input.allPages) return result;
+      const maybeNextHref = nextLinkOf(input.linksOf(reply));
+      if (Option.isNone(maybeNextHref)) return result;
+      const maybeValidatedNext = sameOriginNextUrl({ baseUrl, nextHref: maybeNextHref.value });
+      if (Option.isNone(maybeValidatedNext)) return yield* Effect.fail(failed("pagination link points outside DigitalOcean's API"));
+      const nextUrl = maybeValidatedNext.value.href;
+      if (seen.has(nextUrl)) return yield* Effect.fail(failed("pagination repeated a page"));
+      if (page >= MAX_LIST_PAGES) return yield* Effect.fail(failed(`pagination exceeded ${MAX_LIST_PAGES} pages`));
+      currentUrl = nextUrl;
+    }
+  }
+
   *account(token: string) {
     const { account } = yield* this.required({
       ...ANY_SUCCESS,
@@ -198,23 +290,27 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
   }
 
   *sizes(token: string) {
-    const { sizes } = yield* this.required({
-      ...ANY_SUCCESS,
+    return yield* this.listPages({
       token,
       purpose: "list droplet sizes",
-      request: this.get(`/sizes?per_page=${PER_PAGE}`),
+      path: `/sizes?per_page=${PER_PAGE}`,
       schema: SizesReply,
+      itemsOf: ({ sizes }) =>
+        sizes.map((s) => ({ slug: s.slug, vcpus: s.vcpus, memoryMib: s.memory, priceHourly: s.price_hourly, regions: s.regions, available: s.available })),
+      linksOf: (reply) => reply.links,
+      allPages: true,
     });
-    return sizes.map((s) => ({ slug: s.slug, vcpus: s.vcpus, memoryMib: s.memory, priceHourly: s.price_hourly, regions: s.regions, available: s.available }));
   }
 
   *defaultVpc({ token, region }: { readonly token: string; readonly region: string }) {
-    const { vpcs } = yield* this.required({
-      ...ANY_SUCCESS,
+    const vpcs = yield* this.listPages({
       token,
       purpose: "list VPC networks",
-      request: this.get(`/vpcs?per_page=${PER_PAGE}`),
+      path: `/vpcs?per_page=${PER_PAGE}`,
       schema: VpcsReply,
+      itemsOf: (reply) => reply.vpcs,
+      linksOf: (reply) => reply.links,
+      allPages: true,
     });
     return Option.map(
       Arr.findFirst(vpcs, (vpc) => vpc.default && vpc.region === region),
@@ -251,18 +347,15 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
   }
 
   *dropletsTagged({ token, tag, allPages }: Parameters<IDigitalOceanApi["dropletsTagged"]>[0]) {
-    const result: Droplet[] = [];
-    for (let page = 1; ; page++) {
-      const { droplets } = yield* this.required({
-        ...ANY_SUCCESS,
-        token,
-        purpose: `list the droplets tagged "${tag}"`,
-        request: this.get(`/droplets?tag_name=${encodeURIComponent(tag)}&per_page=${PER_PAGE}&page=${page}`),
-        schema: DropletsReply,
-      });
-      result.push(...droplets.map(dropletOf));
-      if (!allPages || droplets.length < PER_PAGE) return result;
-    }
+    return yield* this.listPages({
+      token,
+      purpose: `list the droplets tagged "${tag}"`,
+      path: `/droplets?tag_name=${encodeURIComponent(tag)}&per_page=${PER_PAGE}&page=1`,
+      schema: DropletsReply,
+      itemsOf: ({ droplets }) => droplets.map(dropletOf),
+      linksOf: (reply) => reply.links,
+      allPages,
+    });
   }
 
   *deleteDroplet({ token, id }: { readonly token: string; readonly id: number }) {
@@ -291,18 +384,15 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
   }
 
   *firewalls({ token, allPages }: Parameters<IDigitalOceanApi["firewalls"]>[0]) {
-    const result: Firewall[] = [];
-    for (let page = 1; ; page++) {
-      const { firewalls } = yield* this.required({
-        ...ANY_SUCCESS,
-        token,
-        purpose: "list firewalls",
-        request: this.get(`/firewalls?per_page=${PER_PAGE}&page=${page}`),
-        schema: FirewallsReply,
-      });
-      result.push(...firewalls.map(firewallOf));
-      if (!allPages || firewalls.length < PER_PAGE) return result;
-    }
+    return yield* this.listPages({
+      token,
+      purpose: "list firewalls",
+      path: `/firewalls?per_page=${PER_PAGE}&page=1`,
+      schema: FirewallsReply,
+      itemsOf: ({ firewalls }) => firewalls.map(firewallOf),
+      linksOf: (reply) => reply.links,
+      allPages,
+    });
   }
 
   *deleteFirewall({ token, id }: { readonly token: string; readonly id: string }) {
@@ -334,9 +424,19 @@ class DigitalOceanApiImpl implements IDigitalOceanApi {
   }
 
   *shares({ token, maybeRegion }: Parameters<IDigitalOceanApi["shares"]>[0]) {
-    const query = Option.match(maybeRegion, { onNone: () => "", onSome: (region) => `?region=${encodeURIComponent(region)}` });
-    const { shares } = yield* this.required({ ...ANY_SUCCESS, token, purpose: "list shares", request: this.get(`/nfs${query}`), schema: SharesReply });
-    return shares.map(shareOf);
+    const params = Option.match(maybeRegion, {
+      onNone: () => `per_page=${PER_PAGE}`,
+      onSome: (region) => `region=${encodeURIComponent(region)}&per_page=${PER_PAGE}`,
+    });
+    return yield* this.listPages({
+      token,
+      purpose: "list shares",
+      path: `/nfs?${params}`,
+      schema: SharesReply,
+      itemsOf: ({ shares }) => shares.map(shareOf),
+      linksOf: (reply) => reply.links,
+      allPages: true,
+    });
   }
 
   *resizeShare({ token, id, region, sizeGib }: { readonly token: string; readonly id: string; readonly region: string; readonly sizeGib: number }) {

@@ -12,7 +12,7 @@ import {
   machineViewOf,
   summarizeDigitalOceanMachine,
   validateMachineReportConfig,
-} from "../src/component/statelessMachines";
+} from "../src/statelessMachines";
 
 const expectSuccess = <A, E>(result: Result.Result<A, E>): A => {
   if (Result.isFailure(result)) throw new Error(`Expected success, got failure: ${String(result.failure)}`);

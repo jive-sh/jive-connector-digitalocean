@@ -1,5 +1,5 @@
 import { Array as Arr, Option, Result } from "effect";
-import { sha256Hex } from "./hashing";
+import { sha256Hex } from "./component/hashing";
 
 export const DEPLOYMENT_TAG_PREFIX = "jive-dep-";
 export const MACHINE_TAG_PREFIX = "jive-worker-";

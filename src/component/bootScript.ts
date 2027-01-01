@@ -102,6 +102,43 @@ export const shellQuote = (word: string): string => `'${word.replaceAll("'", `'\
 
 const base64 = (text: string): string => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 
+const nfsSource = (filesystem: Pick<MountedFilesystem, "host" | "exportPath">): string =>
+  `${filesystem.host.includes(":") ? `[${filesystem.host}]` : filesystem.host}:${filesystem.exportPath}`;
+
+/**
+ * Ensures a read-write NFS share root is writable by non-root container users without touching nested files or
+ * symlinks. Uses `mount -i` to match Docker's direct kernel NFSv4.1 mount (working even without `nfs-common`), and
+ * skips `chmod` when the share root already grants `0777` (avoiding spurious `EPERM` under `root_squash`).
+ */
+const PREPARE_RW_FILESYSTEM: ReadonlyArray<string> = [
+  "prepare_rw_filesystem() {",
+  "  local mount_dir=$1 mount_opts=$2 device=$3 mode",
+  '  if ! mkdir -p -- "$mount_dir" >> "$LOG" 2>&1; then',
+  "    fail 'a filesystem could not be mounted'",
+  "  fi",
+  '  if ! mount -i -t nfs4 -o "$mount_opts" -- "$device" "$mount_dir" >> "$LOG" 2>&1; then',
+  '    rmdir -- "$mount_dir" 2>/dev/null || true',
+  "    fail 'a filesystem could not be mounted'",
+  "  fi",
+  '  if ! mode=$(stat -c %a -- "$mount_dir" 2>> "$LOG") || [ -z "$mode" ]; then',
+  '    umount -i -- "$mount_dir" >> "$LOG" 2>&1 || true',
+  '    rmdir -- "$mount_dir" 2>/dev/null || true',
+  "    fail 'a filesystem could not be prepared'",
+  "  fi",
+  "  if [ $(( 8#$mode & 8#0777 )) -ne $(( 8#0777 )) ]; then",
+  '    if ! chmod 0777 -- "$mount_dir" >> "$LOG" 2>&1; then',
+  '      umount -i -- "$mount_dir" >> "$LOG" 2>&1 || true',
+  '      rmdir -- "$mount_dir" 2>/dev/null || true',
+  "      fail 'a filesystem could not be prepared'",
+  "    fi",
+  "  fi",
+  '  if ! umount -i -- "$mount_dir" >> "$LOG" 2>&1; then',
+  "    fail 'a filesystem could not be prepared'",
+  "  fi",
+  '  rmdir -- "$mount_dir" 2>/dev/null || true',
+  "}",
+];
+
 /** What `docker run` gets: Docker's flags, then the image, then the task's own command, kept apart so only the flags are checked. */
 export function dockerRun(input: BootScriptInput): { readonly flags: ReadonlyArray<string>; readonly image: string; readonly command: ReadonlyArray<string> } {
   // Docker must not populate an empty read-only share with files from the image.
@@ -129,10 +166,11 @@ export function dockerRun(input: BootScriptInput): { readonly flags: ReadonlyArr
 }
 
 /**
- * The droplet's user data: a script that pulls the image, mounts the filesystems, runs the container with its network
- * narrowed to its kind (persistently when `maybeDeadline` is none, or bounded under `timeout` when set), and posts its
- * exit code and the end of its output to the report address with the worker's one-time secret. It never runs the
- * container privileged: the run arguments are checked before anything is written.
+ * The droplet's user data: a script that pulls the image, mounts the filesystems (preparing each read-write NFS share
+ * root so non-root container users can write to it), runs the container with its network narrowed to its kind
+ * (persistently when `maybeDeadline` is none, or bounded under `timeout` when set), and posts its exit code and the
+ * end of its output to the report address with the worker's one-time secret. It never runs the container privileged:
+ * the run arguments are checked before anything is written.
  */
 export function bootScript(input: BootScriptInput): string {
   const maybeContainerRefusal = refusalOfContainer(input);
@@ -144,10 +182,23 @@ export function bootScript(input: BootScriptInput): string {
     .map(([name, value]) => `${name}=${value}`)
     .join("\n");
   const maybeDeadlineSeconds = Option.map(input.maybeDeadline, (deadline) => Math.floor(deadline / 1000));
-  const filesystemLines = input.filesystems.map(
-    (filesystem, index) =>
-      `docker volume create --driver local --opt type=nfs4 --opt ${shellQuote(`o=addr=${filesystem.host},nfsvers=4.1,${filesystem.readOnly ? "ro" : "rw"}`)} --opt ${shellQuote(`device=:${filesystem.exportPath}`)} jive-volume-${index} > /dev/null || fail 'a filesystem could not be mounted'`,
-  );
+  const hasWritableFilesystem = input.filesystems.some(({ readOnly }) => !readOnly);
+  const filesystemLines = [
+    ...(hasWritableFilesystem ? PREPARE_RW_FILESYSTEM : []),
+    ...input.filesystems.flatMap((filesystem, index) => {
+      const mountOptions = `addr=${filesystem.host},nfsvers=4.1,${filesystem.readOnly ? "ro" : "rw"}`;
+      const createLine = [
+        "docker volume create --driver local --opt type=nfs4",
+        `--opt ${shellQuote(`o=${mountOptions}`)}`,
+        `--opt ${shellQuote(`device=:${filesystem.exportPath}`)}`,
+        `jive-volume-${index} > /dev/null || fail 'a filesystem could not be mounted'`,
+      ].join(" ");
+      if (filesystem.readOnly) return [createLine];
+      const mountDir = `/run/jive/mounts/${index}`;
+      const prepareLine = `prepare_rw_filesystem ${shellQuote(mountDir)} ${shellQuote(mountOptions)} ${shellQuote(nfsSource(filesystem))}`;
+      return [createLine, prepareLine];
+    }),
+  ];
   const dockerRunArgs = [...run.flags, run.image, ...run.command].map(shellQuote).join(" ");
   const pullLines = Option.match(maybeDeadlineSeconds, {
     onNone: () => [`docker pull ${shellQuote(input.image)} >> "$LOG" 2>&1 || fail 'the image could not be pulled'`],

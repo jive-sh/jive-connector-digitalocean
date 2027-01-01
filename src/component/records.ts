@@ -102,13 +102,17 @@ export const recordFreshShare = internalMutation({
 
 export const recordedFreshShare = internalQuery({
   args: freshShareArgs.fields,
-  handler: async (ctx, { shareId, organization, connection, holder, filesystem }) => {
+  handler: async (ctx, { shareId, organization, connection, ...args }) => {
+    const maybeFilesystem = Option.fromUndefinedOr(args.filesystem);
     const maybeReceipt = Option.filter(
       await freshShare(ctx, shareId),
-      (receipt) => receipt.organization === organization && receipt.connection === connection && receipt.holder === holder && receipt.filesystem === filesystem,
+      (receipt) =>
+        receipt.organization === organization &&
+        receipt.connection === connection &&
+        Option.match(maybeFilesystem, { onNone: () => true, onSome: (filesystem) => receipt.filesystem === filesystem }),
     );
     if (Option.isNone(maybeReceipt)) return;
-    return maybeReceipt.value.region;
+    return { filesystem: maybeReceipt.value.filesystem, region: maybeReceipt.value.region };
   },
 });
 
@@ -392,7 +396,7 @@ const accountsOf = makeFunctionReference<
 >("connection:forOrganization");
 const removeWorker = makeFunctionReference<
   "action",
-  { connection: string; caller: WorkerRecord["caller"]; id: string },
+  { connection: string; organization: string; id: string },
   { readonly status: "removed" | "missing" } | { readonly status: "refused"; readonly reason: string }
 >("workers:remove");
 
@@ -443,7 +447,7 @@ export const removeMachine = internalAction({
     const connections = await ctx.runQuery(accountsOf, { organization: record.organization });
     const maybeOwn = Arr.findFirst(connections, ({ account }) => account.id === record.account);
     if (Option.isNone(maybeOwn)) return;
-    const removed = await ctx.runAction(removeWorker, { connection: maybeOwn.value.connection, caller: record.caller, id: record.worker });
+    const removed = await ctx.runAction(removeWorker, { connection: maybeOwn.value.connection, organization: record.organization, id: record.worker });
     if (removed.status === "refused") console.warn(`the machine of ${record.worker} wasn't removed: ${removed.reason}`);
   },
 });

@@ -4,6 +4,7 @@ import { Array as Arr, Effect, Equal, Option, Record, Result, Schema, pipe } fro
 import { FetchHttpClient } from "effect/http";
 import {
   openCredential,
+  reachIncludes,
   sealCredential,
   signInExpired,
   type ConnectorSystem,
@@ -69,7 +70,6 @@ type WorkerResource = Infer<typeof compute.resourceTypes.worker.resource>;
 type FilesystemResource = Infer<typeof compute.resourceTypes.filesystem.resource>;
 type WorkerSpec = Infer<typeof compute.resourceTypes.worker.spec>;
 type WorkerChanges = Infer<typeof compute.resourceTypes.worker.changes>;
-type Caller = { readonly holder: string; readonly organization: string };
 
 const environmentBinding = (organization: string, worker: string): string => JSON.stringify(["worker-env", organization, worker]);
 const decodeEnvironment = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)));
@@ -94,13 +94,12 @@ type FreshShareReceipt = {
   readonly shareId: string;
 };
 
-const authorized = makeFunctionReference<"query", Record<string, unknown>, unknown>("connection:authorized");
-const Authorized = Schema.Union([
+const sealedOf = makeFunctionReference<"query", Record<string, unknown>, unknown>("connection:sealedOf");
+const ConnectionAccess = Schema.Union([
   Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }),
-  Schema.Struct({ status: Schema.Literal("allowed"), maybeImmutableIds: Schema.OptionFromNullOr(Schema.Array(Schema.String)) }).pipe(
-    Schema.encodeKeys({ maybeImmutableIds: "immutableIds" }),
-  ),
+  Schema.Struct({ status: Schema.Literal("allowed") }),
 ]);
+const RecordedFreshShare = Schema.OptionFromNullOr(Schema.Struct({ filesystem: Schema.String, region: Schema.String }));
 
 /** Convex's own calls as Effects; the component's functions never fail for the system's reasons, so a throw is a defect. */
 const run = <A>(call: () => Promise<A>): Effect.Effect<A> => Effect.promise(call);
@@ -130,10 +129,63 @@ const hex = (bytes: Uint8Array): string => [...new Uint8Array(bytes)].map((byte)
 const sha256 = (text: string): Effect.Effect<string> => Effect.promise(() => sha256Hex(text));
 const randomHex = (bytes: number): string => hex(crypto.getRandomValues(new Uint8Array(bytes)));
 
-/** A filesystem's share at DigitalOcean: one per `<pool>/<name>`. */
-export const shareName = (filesystem: string): string => `jive-${filesystem.replace("/", "-")}`;
+const SHARE_PREFIX = "jive-";
 
-const filesystemOf = (share: Share, { pool, name }: { readonly pool: string; readonly name: string }): FilesystemResource => {
+/** A filesystem's share at DigitalOcean: one per `<pool>/<name>`. */
+export const shareName = (filesystem: string): string => `${SHARE_PREFIX}${filesystem.replace("/", "-")}`;
+
+type FilesystemParts = { readonly pool: string; readonly name: string };
+
+const filesystemPartsOf = (pool: string, name: string): Option.Option<FilesystemParts> =>
+  Option.map(compute.resourceTypes.filesystem.id.fromParts({ pool, name }), (parsed) => partsOf(parsed.parts));
+
+/**
+ * Maps a DigitalOcean share name (`jive-<pool>-<name>`) back to `{ pool, name }` within `reach`, or returns a refusal
+ * when the share does not belong to any pool this connection reaches.
+ */
+function sharePartsWithinReach(input: {
+  readonly name: string;
+  readonly reach: ReadonlyArray<string>;
+  readonly maybeScopedPool: Option.Option<string>;
+}): { readonly status: "matched"; readonly parts: FilesystemParts } | Refusal {
+  const { name, reach, maybeScopedPool } = input;
+  if (!name.startsWith(SHARE_PREFIX)) {
+    return refused("the share does not belong to a pool this connection reaches");
+  }
+  const rest = name.slice(SHARE_PREFIX.length);
+  if (!reach.includes("*")) {
+    const pools = [...reach].sort((a, b) => b.length - a.length);
+    for (const entry of pools) {
+      const pool = entry.toLowerCase();
+      if (!rest.startsWith(`${pool}-`)) continue;
+      const maybeParts = filesystemPartsOf(pool, rest.slice(pool.length + 1));
+      if (Option.isSome(maybeParts) && reachIncludes(reach, maybeParts.value.pool)) {
+        return { status: "matched", parts: maybeParts.value };
+      }
+    }
+    const dash = rest.indexOf("-");
+    const hint = dash > 0 ? rest.slice(0, dash) : "";
+    return hint.length > 0 ? refused(`the connection doesn't reach "${hint}"`) : refused("the share does not belong to a pool this connection reaches");
+  }
+  if (Option.isSome(maybeScopedPool)) {
+    const scoped = maybeScopedPool.value;
+    if (rest.startsWith(`${scoped}-`)) {
+      const maybeScopedParts = filesystemPartsOf(scoped, rest.slice(scoped.length + 1));
+      if (Option.isSome(maybeScopedParts) && reachIncludes(reach, maybeScopedParts.value.pool)) {
+        return { status: "matched", parts: maybeScopedParts.value };
+      }
+    }
+  }
+  for (let dash = rest.indexOf("-"); dash > 0; dash = rest.indexOf("-", dash + 1)) {
+    const maybeParts = filesystemPartsOf(rest.slice(0, dash), rest.slice(dash + 1));
+    if (Option.isSome(maybeParts) && reachIncludes(reach, maybeParts.value.pool)) {
+      return { status: "matched", parts: maybeParts.value };
+    }
+  }
+  return refused("the share does not belong to a pool this connection reaches");
+}
+
+const filesystemOf = (share: Share, { pool, name }: FilesystemParts): FilesystemResource => {
   return { id: `${pool}/${name}`, pool, name, sizeGib: share.sizeGib, region: share.region, state: share.status === "ACTIVE" ? "ready" : "creating" };
 };
 
@@ -296,58 +348,74 @@ function* workerOf(input: {
   };
 }
 
-/** Each filesystem a worker mounts, if the caller may mount it and its share is ready; else why not. */
+/** Each filesystem a worker mounts, if the connection reaches it, enables filesystems, and its share is ready; else why not. */
 function* mountedFilesystems(input: {
   readonly ctx: SystemCtx;
   readonly connection: string;
+  readonly organization: string;
+  readonly reach: ReadonlyArray<string>;
   readonly token: string;
-  readonly caller: Caller;
   readonly filesystems: WorkerSpec["filesystems"];
-  readonly namedOnly: boolean;
+  readonly maybeScope: Option.Option<WorkerScope>;
 }) {
-  const { ctx, connection, token, caller, filesystems: requestedFilesystems } = input;
+  const { ctx, connection, organization, reach, token, filesystems: requestedFilesystems, maybeScope } = input;
   const api = yield* DigitalOceanApi;
   const filesystems: Array<MountedFilesystem & { readonly share: Share }> = [];
   if (requestedFilesystems.length === 0) return { filesystems };
-  const authorizedMounts: Array<{
+  const requestedMounts: Array<{
     readonly id: string;
+    readonly pool: string;
     readonly path: string;
     readonly readOnly: boolean;
-    readonly maybeImmutableIds: Option.Option<ReadonlyArray<string>>;
+    readonly maybeImmutableId: Option.Option<string>;
   }> = [];
-  for (const { filesystem, path, readOnly = false } of requestedFilesystems) {
+  const checks: Array<{ readonly resourceType: string; readonly reach: string }> = [];
+  for (const { filesystem, path, readOnly = false, immutableId } of requestedFilesystems) {
     const maybeParsed = compute.resourceTypes.filesystem.id.parseId(filesystem);
     if (Option.isNone(maybeParsed)) return refused(`"${filesystem}" is no filesystem id`);
     const parsed = maybeParsed.value;
-    const allowed = yield* pipe(
-      run(() =>
-        ctx.runQuery(authorized, {
-          connection,
-          caller,
-          grant: { resourceType: "filesystem", instance: parsed.id, permission: "mount" },
-          names: "resource",
-          reach: parsed.reach,
-          namedOnly: input.namedOnly,
-        }),
-      ),
-      Effect.flatMap(Schema.decodeUnknownEffect(Authorized)),
-      Effect.orDie,
-    );
-    if (allowed.status !== "allowed") return refused(`${caller.holder} may not mount ${filesystem}: ${allowed.reason}`);
-    authorizedMounts.push({ id: parsed.id, path, readOnly, maybeImmutableIds: allowed.maybeImmutableIds });
+    if (!reachIncludes(reach, parsed.reach)) return refused(`the connection doesn't reach "${parsed.reach}"`);
+    const maybeImmutableId = Option.fromUndefinedOr(immutableId);
+    if (Option.exists(maybeImmutableId, (value) => value.trim().length === 0)) {
+      return refused(`immutableId for ${parsed.id} must be non-empty`);
+    }
+    checks.push({ resourceType: "filesystem", reach: parsed.reach });
+    requestedMounts.push({ id: parsed.id, pool: parsed.reach, path, readOnly, maybeImmutableId });
   }
+  const access = yield* pipe(
+    run(() => ctx.runQuery(sealedOf, { connection, organization, checks })),
+    Effect.flatMap(Schema.decodeUnknownEffect(ConnectionAccess)),
+    Effect.orDie,
+  );
+  if (access.status !== "allowed") return refused(access.reason);
   const shares = yield* api.shares({ token, maybeRegion: Option.none() });
-  for (const { id, path, readOnly, maybeImmutableIds } of authorizedMounts) {
+  for (const { id, pool, path, readOnly, maybeImmutableId } of requestedMounts) {
+    const maybeShare = Option.match(maybeImmutableId, {
+      onNone: () => Arr.findFirst(shares, ({ name }) => name === shareName(id)),
+      onSome: (immutableId) => Arr.findFirst(shares, (share) => share.id === immutableId),
+    });
+    if (Option.isNone(maybeShare)) {
+      return Option.isSome(maybeImmutableId)
+        ? refused(`the DigitalOcean share for ${id} does not match the requested immutableId`)
+        : refused(`the filesystem ${id} isn't ready`);
+    }
+    const share = maybeShare.value;
+    if (Option.isSome(maybeImmutableId)) {
+      const prefix = shareName(`${pool}/`);
+      const maybeShareParts = share.name.startsWith(prefix) ? filesystemPartsOf(pool, share.name.slice(prefix.length)) : Option.none();
+      if (Option.isNone(maybeShareParts) || !reachIncludes(reach, maybeShareParts.value.pool)) {
+        return refused(`the DigitalOcean share ${share.id} does not belong to a pool this connection reaches`);
+      }
+      if (Option.exists(maybeScope, (scope) => maybeShareParts.value.pool !== scope.pool)) {
+        return refused(`workers in ${maybeScope.value.pool} may mount only filesystems in that pool`);
+      }
+    }
     const maybeMount = pipe(
-      Arr.findFirst(shares, ({ name }) => name === shareName(id)),
+      Option.some(share),
       Option.filter(({ status }) => status === "ACTIVE"),
-      Option.flatMap((share) => Option.all({ share: Option.some(share), host: share.maybeHost, exportPath: share.maybeMountPath })),
+      Option.flatMap((active) => Option.all({ share: Option.some(active), host: active.maybeHost, exportPath: active.maybeMountPath })),
     );
     if (Option.isNone(maybeMount)) return refused(`the filesystem ${id} isn't ready`);
-    const { share } = maybeMount.value;
-    if (Option.exists(maybeImmutableIds, (pinned) => !share.id || !pinned.includes(share.id))) {
-      return refused(`the DigitalOcean share for ${id} does not match the mount grant`);
-    }
     filesystems.push({ ...maybeMount.value, containerPath: path, readOnly });
   }
   if (new Set(filesystems.map(({ share }) => share.region)).size > 1) return refused("a worker's filesystems must all be in one region");
@@ -357,33 +425,37 @@ function* mountedFilesystems(input: {
 interface WorkerAccess {
   readonly ctx: SystemCtx;
   readonly connection: string;
-  readonly caller: Caller;
+  readonly organization: string;
+  readonly reach: ReadonlyArray<string>;
   readonly credential: DigitalOceanCredential;
   /** The pool a bound call names, whose workers are the only ones it may touch; none for a call on a worker's own id. */
   readonly maybeBoundPool: Option.Option<string>;
+  /** The explicit owner supplied by `createBound`, `getBound`, or `removeBound`; none for direct/unbound calls and `getPlacement`. */
+  readonly maybeOwner: Option.Option<string>;
 }
 
-/** A pool grant never confers ownership of another holder's worker or a legacy record. */
+/** A bound call never confers ownership of another owner's worker or a legacy record. */
 function* findWorker(
   input: WorkerAccess & { readonly worker: string; readonly creating: boolean },
 ): Effect.fn.Return<Refusal | { readonly status: "missing" } | { readonly status: "found"; readonly record: WorkerRecord }> {
-  const { ctx, caller, connection, credential, worker, maybeBoundPool, creating } = input;
+  const { ctx, organization, connection, credential, worker, maybeBoundPool, maybeOwner, creating } = input;
   if (Option.exists(maybeBoundPool, (pool) => !isWorkerIn(pool, worker))) {
     return refused("the worker ID must name a worker in the bound pool");
   }
   const maybeRecord = Option.map(
-    Option.fromNullOr(yield* run(() => ctx.runQuery(records.find, { organization: caller.organization, worker }))),
+    Option.fromNullOr(yield* run(() => ctx.runQuery(records.find, { organization, worker }))),
     workerRecordOf,
   );
   if (Option.isNone(maybeRecord)) return { status: "missing" };
   const record = maybeRecord.value;
   const exactConnection = Option.isSome(maybeBoundPool) || Option.isSome(record.maybeConnection);
-  const checkCreator = Option.isSome(maybeBoundPool) || (creating && Option.isSome(record.maybeConnection));
-  if (
-    record.account !== credential.account ||
-    (exactConnection && !Option.contains(record.maybeConnection, connection)) ||
-    (checkCreator && (record.caller.holder !== caller.holder || record.caller.organization !== caller.organization))
-  ) {
+  const wrongOwner = Option.match(maybeOwner, {
+    onNone: () =>
+      (creating && Option.isSome(record.maybeConnection)) ||
+      (Option.isSome(maybeBoundPool) && (record.caller.organization !== organization || !record.caller.holder)),
+    onSome: (owner) => owner.trim().length === 0 || record.caller.holder !== owner || record.caller.organization !== organization,
+  });
+  if (record.account !== credential.account || (exactConnection && !Option.contains(record.maybeConnection, connection)) || wrongOwner) {
     return refused("the worker belongs to another creator or connection");
   }
   return { status: "found", record };
@@ -398,13 +470,12 @@ function* createWorker(
     readonly maybeScope: Option.Option<WorkerScope>;
   },
 ) {
-  const { ctx, connection, credential, caller, spec, maybeReportUrl, maybeConnectionKey, maybeScope, maybeBoundPool } = input;
+  const { ctx, connection, organization, reach, credential, spec, maybeReportUrl, maybeConnectionKey, maybeScope, maybeBoundPool, maybeOwner } = input;
   const token = credential.accessToken;
   const api = yield* DigitalOceanApi;
-  const organization = caller.organization;
   const worker = `${spec.pool}/${spec.name}`;
   const bound = Option.isSome(maybeBoundPool);
-  if (bound && !caller.holder) return refused("a bound worker requires a creator");
+  if (bound && !Option.exists(maybeOwner, (owner) => owner.trim().length > 0)) return refused("a bound worker requires an owner");
   if (Option.exists(maybeBoundPool, (pool) => spec.pool !== pool)) return refused("the worker spec must name the bound pool");
   if (Option.isSome(maybeScope) && Option.isNone(compute.resourceTypes.worker.id.parseId(worker))) return refused("invalid worker name");
   if (
@@ -432,7 +503,7 @@ function* createWorker(
   });
   if (Option.isSome(maybeContainerRefusal)) return refused(maybeContainerRefusal.value);
 
-  const mounted = yield* mountedFilesystems({ ctx, connection, token, caller, filesystems: spec.filesystems, namedOnly: bound });
+  const mounted = yield* mountedFilesystems({ ctx, connection, organization, reach, token, filesystems: spec.filesystems, maybeScope });
   if ("status" in mounted) return mounted;
   const maybeShare = Option.map(Arr.head(mounted.filesystems), ({ share }) => share);
   const region = Option.match(maybeShare, { onNone: () => credential.region, onSome: (share) => share.region });
@@ -455,14 +526,19 @@ function* createWorker(
     sealedEnvironment,
     size: maybeSize.value.slug,
     network: spec.network,
-    filesystems: spec.filesystems.map(({ filesystem, path, readOnly = false }) => ({ filesystem, path, readOnly })),
+    filesystems: spec.filesystems.map(({ filesystem, path, readOnly = false, immutableId }) => ({
+      filesystem,
+      path,
+      readOnly,
+      ...Option.match(Option.fromUndefinedOr(immutableId), { onNone: () => ({}), onSome: (value) => ({ immutableId: value }) }),
+    })),
   };
   const maybeInserted = yield* runForText(() =>
     ctx.runMutation(records.insert, {
       organization,
       worker,
       tag,
-      caller,
+      caller: { holder: Option.getOrElse(maybeOwner, () => `organization:${organization}`), organization },
       account: credential.account,
       region,
       reportSecretHash,
@@ -537,7 +613,7 @@ function* updateWorker(
     readonly maybeScope: Option.Option<WorkerScope>;
   },
 ) {
-  const { ctx, connection, credential, caller, worker, pool, changes, maybeReportUrl, maybeConnectionKey, maybeScope } = input;
+  const { ctx, connection, organization, reach, credential, worker, pool, changes, maybeReportUrl, maybeConnectionKey, maybeScope } = input;
   const token = credential.accessToken;
   const api = yield* DigitalOceanApi;
   const found = yield* findWorker({ ...input, worker, creating: false });
@@ -591,7 +667,7 @@ function* updateWorker(
   }
 
   const bound = Option.isSome(record.maybeConnection);
-  const mounted = yield* mountedFilesystems({ ctx, connection, token, caller, filesystems: current.filesystems, namedOnly: bound });
+  const mounted = yield* mountedFilesystems({ ctx, connection, organization, reach, token, filesystems: current.filesystems, maybeScope });
   if ("status" in mounted) return mounted;
   if (mounted.filesystems.some(({ share }) => share.region !== record.region)) return refused("a worker's filesystems must remain in its region");
   const maybeVpcId = Option.flatMap(Arr.head(mounted.filesystems), ({ share }) => Arr.head(share.vpcIds));
@@ -734,6 +810,42 @@ function* shareOf({
   return Arr.findFirst(shares, ({ name }) => name === shareName(id));
 }
 
+type ResolvedFilesystemTarget =
+  | { readonly status: "missing" }
+  | Refusal
+  | { readonly status: "found"; readonly share: Share; readonly parts: FilesystemParts };
+
+/**
+ * Resolves a filesystem target given either a canonical `<pool>/<name>` ID or a DigitalOcean NFS share UUID,
+ * enforcing `reachIncludes(reach, pool)` on the resolved share.
+ */
+function* resolveFilesystemTarget(input: {
+  readonly credential: SealedCredential;
+  readonly id: string;
+  readonly reach: ReadonlyArray<string>;
+  readonly maybeScopedPool: Option.Option<string>;
+}): Effect.fn.Return<ResolvedFilesystemTarget, DigitalOceanRequestFailed, DigitalOceanApi> {
+  const { credential, id, reach, maybeScopedPool } = input;
+  const maybeParsed = compute.resourceTypes.filesystem.id.parseId(id);
+  if (Option.isSome(maybeParsed)) {
+    const parsed = partsOf(maybeParsed.value.parts);
+    if (!reachIncludes(reach, parsed.pool)) return refused(`the connection doesn't reach "${parsed.pool}"`);
+    const shares = yield* (yield* DigitalOceanApi).shares({ token: credential.accessToken, maybeRegion: Option.none() });
+    const maybeShare = Arr.findFirst(shares, ({ name }) => name === shareName(maybeParsed.value.id));
+    return Option.match(maybeShare, {
+      onNone: () => ({ status: "missing" as const }),
+      onSome: (share) => ({ status: "found" as const, share, parts: parsed }),
+    });
+  }
+  const shares = yield* (yield* DigitalOceanApi).shares({ token: credential.accessToken, maybeRegion: Option.none() });
+  const maybeShare = Arr.findFirst(shares, (share) => share.id === id);
+  if (Option.isNone(maybeShare)) return { status: "missing" as const };
+  const share = maybeShare.value;
+  const matched = sharePartsWithinReach({ name: share.name, reach, maybeScopedPool });
+  if (matched.status === "refused") return matched;
+  return { status: "found" as const, share, parts: matched.parts };
+}
+
 /** The DigitalOcean system, against its API and OAuth endpoints at the addresses given when a call is made. */
 export function digitalOceanSystem(input: {
   readonly apiUrl: () => string;
@@ -745,13 +857,16 @@ export function digitalOceanSystem(input: {
 }): ConnectorSystem<readonly [typeof scopedCompute], SealedCredential> & {
   removeStoredWorker(input: { ctx: SystemCtx; token: SealedCredential; record: WorkerRecord }): Effect.Effect<void, SystemError>;
 } {
-  type Failure = DigitalOceanRequestFailed | SignInFailed;
+  type Failure = DigitalOceanRequestFailed | SignInFailed | SystemFailure;
   type Body<A> = () => Effect.fn.Return<A, Failure, DigitalOceanApi | DigitalOceanSignIn>;
-  const failureOf = (failure: Failure): SystemFailure =>
-    failure._tag === "SignInFailed"
+  const failureOf = (failure: Failure): SystemFailure => {
+    if (failure._tag === "SystemFailure") return failure;
+    return failure._tag === "SignInFailed"
       ? { _tag: "SystemFailure", maybeCode: Option.some(failure.code), message: "signing in to DigitalOcean failed" }
       : { _tag: "SystemFailure", maybeCode: failure.kind === "transientRequest" ? Option.some(failure.kind) : Option.none(), message: failure.message };
-  const endsSignIn = (failure: Failure): boolean => (failure._tag === "SignInFailed" ? failure.signInExpired : failure.kind === "signInExpired");
+  };
+  const endsSignIn = (failure: Failure): boolean =>
+    failure._tag === "SystemFailure" ? false : failure._tag === "SignInFailed" ? failure.signInExpired : failure.kind === "signInExpired";
   const provided = <A>(body: Body<A>): Effect.Effect<A, Failure> =>
     Effect.suspend(() =>
       pipe(
@@ -773,14 +888,20 @@ export function digitalOceanSystem(input: {
   });
   type Call = SystemCall<SealedCredential>;
   type ShareTarget = Call & { readonly id: string; readonly shareId: string; readonly parts: Readonly<Record<string, string>> };
-  const receiptFor = ({ caller, connection, id, shareId }: Pick<ShareTarget, "caller" | "connection" | "id" | "shareId">): FreshShareReceipt => ({
-    organization: caller.organization,
+  const receiptFor = ({
+    organization,
     connection,
-    holder: caller.holder,
+    id,
+    shareId,
+  }: Pick<ShareTarget, "organization" | "connection" | "id" | "shareId">): FreshShareReceipt => ({
+    organization,
+    connection,
+    holder: organization,
     filesystem: id,
     shareId,
   });
-  function* exactShare({ ctx, token, id, parts, shareId, caller, connection, maybeImmutableIds }: ShareTarget): Effect.fn.Return<
+  const decodeRecordedFreshShare = Schema.decodeUnknownEffect(RecordedFreshShare);
+  function* exactShare({ ctx, token, id, shareId, organization, connection, reach }: ShareTarget): Effect.fn.Return<
     | Refusal
     | { readonly status: "missing" }
     | {
@@ -790,60 +911,96 @@ export function digitalOceanSystem(input: {
     DigitalOceanRequestFailed,
     DigitalOceanApi
   > {
-    const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: partsOf(parts).pool });
-    if (Option.isNone(maybeScope)) return refused("an exact filesystem operation requires the configured worker pool");
-    if (Option.exists(maybeImmutableIds, (pinned) => !pinned.includes(shareId))) return refused("the share does not match the filesystem grant");
-    const maybeRegion = yield* runForText(() => ctx.runQuery(records.recordedFreshShare, receiptFor({ caller, connection, id, shareId })));
-    if (Option.isNone(maybeRegion)) return refused("this caller did not create the share through this connection");
-    const region = maybeRegion.value;
+    const maybeConfigured = input.scopedPool();
+    if (Option.isSome(maybeConfigured) && Option.isNone(compute.resourceTypes.worker.createdIn.id.parseId(maybeConfigured.value))) {
+      return yield* Effect.fail(
+        new DigitalOceanRequestFailed({ purpose: "scope worker cleanup", detail: "WORKER_SCOPED_POOL must name one compute pool", kind: "final" }),
+      );
+    }
+    const maybeParsed = compute.resourceTypes.filesystem.id.parseId(id);
+    let canonicalFilesystem: string;
+    let region: string;
+    if (Option.isSome(maybeParsed)) {
+      const pool = maybeParsed.value.reach;
+      if (!reachIncludes(reach, pool)) return refused(`the connection doesn't reach "${pool}"`);
+      const maybeScope = yield* workerScope({ maybeConfigured, organization, pool });
+      if (Option.isNone(maybeScope)) return refused("an exact filesystem operation requires the configured worker pool");
+      const maybeReceipt = yield* pipe(
+        run(() => ctx.runQuery(records.recordedFreshShare, { organization, connection, shareId, filesystem: maybeParsed.value.id })),
+        Effect.flatMap(decodeRecordedFreshShare),
+        Effect.orDie,
+      );
+      if (Option.isNone(maybeReceipt)) return refused("this connection did not create the share");
+      canonicalFilesystem = maybeReceipt.value.filesystem;
+      region = maybeReceipt.value.region;
+    } else {
+      if (id !== shareId) return refused("the share ID does not match the filesystem ID");
+      const maybeReceipt = yield* pipe(
+        run(() => ctx.runQuery(records.recordedFreshShare, { organization, connection, shareId })),
+        Effect.flatMap(decodeRecordedFreshShare),
+        Effect.orDie,
+      );
+      if (Option.isNone(maybeReceipt)) return refused("this connection did not create the share");
+      const maybeRecordedParsed = compute.resourceTypes.filesystem.id.parseId(maybeReceipt.value.filesystem);
+      if (Option.isNone(maybeRecordedParsed)) return refused("the recorded filesystem ID is invalid");
+      const pool = maybeRecordedParsed.value.reach;
+      if (!reachIncludes(reach, pool)) return refused(`the connection doesn't reach "${pool}"`);
+      const maybeScope = yield* workerScope({ maybeConfigured, organization, pool });
+      if (Option.isNone(maybeScope)) return refused("an exact filesystem operation requires the configured worker pool");
+      canonicalFilesystem = maybeReceipt.value.filesystem;
+      region = maybeReceipt.value.region;
+    }
     const api = yield* DigitalOceanApi;
     const target = { token: token.accessToken, id: shareId, region };
     const maybeFound = yield* api.getShare(target);
     if (Option.isNone(maybeFound)) return { status: "missing" as const };
     const share = maybeFound.value;
-    if (share.id !== shareId || share.name !== shareName(id) || share.region !== region) {
+    if (share.id !== shareId || share.name !== shareName(canonicalFilesystem) || share.region !== region) {
       return refused("DigitalOcean did not return the recorded share identity");
     }
     if (share.status === "DELETED") return { status: "missing" as const };
     return { share, target };
   }
-  /** The pool each bound operation is on, as `WorkerAccess` has it. */
+  /** The pool and explicit owner each bound operation carries, as `WorkerAccess` has them. */
   interface Bound {
     readonly maybeBoundPool: Option.Option<string>;
+    readonly maybeOwner: Option.Option<string>;
   }
-  const UNBOUND: Bound = { maybeBoundPool: Option.none() };
-  const boundTo = (pool: string): Bound => ({ maybeBoundPool: Option.some(pool) });
-  const create = ({ ctx, connection, caller, token, spec, maybeBoundPool }: Call & Bound & { readonly spec: WorkerSpec }) =>
+  const UNBOUND: Bound = { maybeBoundPool: Option.none(), maybeOwner: Option.none() };
+  const boundTo = (pool: string, maybeOwner: Option.Option<string>): Bound => ({ maybeBoundPool: Option.some(pool), maybeOwner });
+  const create = ({ ctx, connection, organization, reach, token, spec, maybeBoundPool, maybeOwner }: Call & Bound & { readonly spec: WorkerSpec }) =>
     withApi(function* () {
-      const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: spec.pool });
+      const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization, pool: spec.pool });
       return yield* createWorker({
         ctx,
         connection,
+        organization,
+        reach,
         credential: yield* teamOf(token),
-        caller,
         spec,
         maybeReportUrl: input.reportUrl(),
         maybeConnectionKey: input.connectionKey(),
         maybeScope,
         maybeBoundPool,
+        maybeOwner,
       });
     });
   type Target = Call & Bound & { readonly worker: string; readonly pool: string };
-  const get = ({ ctx, connection, caller, token, worker, pool, maybeBoundPool }: Target) =>
+  const get = ({ ctx, connection, organization, reach, token, worker, pool, maybeBoundPool, maybeOwner }: Target) =>
     withApi(function* () {
       const credential = yield* teamOf(token);
       if (Option.isNone(maybeBoundPool)) {
-        const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool });
-        yield* sweep({ ctx, credential, organization: caller.organization, maybeScope });
+        const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization, pool });
+        yield* sweep({ ctx, credential, organization, maybeScope });
       }
-      const found = yield* findWorker({ ctx, connection, caller, credential, worker, maybeBoundPool, creating: false });
+      const found = yield* findWorker({ ctx, connection, organization, reach, credential, worker, maybeBoundPool, maybeOwner, creating: false });
       if (found.status !== "found") return { status: "missing" as const };
       return { status: "found" as const, resource: yield* workerOf({ ctx, token: credential.accessToken, record: found.record }) };
     });
-  const remove = ({ ctx, connection, caller, token, worker, pool, maybeBoundPool }: Target) =>
+  const remove = ({ ctx, connection, organization, reach, token, worker, pool, maybeBoundPool, maybeOwner }: Target) =>
     withApi(function* () {
       const credential = yield* teamOf(token);
-      const found = yield* findWorker({ ctx, connection, caller, credential, worker, maybeBoundPool, creating: false });
+      const found = yield* findWorker({ ctx, connection, organization, reach, credential, worker, maybeBoundPool, maybeOwner, creating: false });
       if (found.status !== "found") return { status: "missing" as const };
       const { record } = found;
       if (record.provisioning) {
@@ -851,7 +1008,7 @@ export function digitalOceanSystem(input: {
         return refused("worker creation is still in progress, removal is queued");
       }
       const maybeScope = Option.isNone(record.maybeConnection)
-        ? yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool })
+        ? yield* workerScope({ maybeConfigured: input.scopedPool(), organization, pool })
         : Option.none<WorkerScope>();
       if (
         Option.isNone(record.maybeMachineRemovedAt) &&
@@ -967,12 +1124,21 @@ export function digitalOceanSystem(input: {
     issue: () => Effect.succeed({ status: "unavailable" as const, reason: "a compute connection makes no credential for a job" }),
     resources: {
       worker: {
-        getPlacement: ({ ctx, connection, caller, token, id: pool, worker }) =>
+        getPlacement: ({ ctx, connection, organization, reach, token, id: pool, worker }) =>
           withApi(function* () {
-            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool });
+            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization, pool });
             if (Option.isNone(maybeScope)) return refused("worker placement requires the configured worker pool");
             const credential = yield* teamOf(token);
-            const found = yield* findWorker({ ctx, connection, caller, credential, worker, ...boundTo(pool), creating: false });
+            const found = yield* findWorker({
+              ctx,
+              connection,
+              organization,
+              reach,
+              credential,
+              worker,
+              ...boundTo(pool, Option.none()),
+              creating: false,
+            });
             if (found.status !== "found" || Option.isNone(found.record.maybeDropletId) || Option.isSome(found.record.maybeMachineRemovedAt))
               return { status: "missing" as const };
             const { record } = found;
@@ -986,17 +1152,17 @@ export function digitalOceanSystem(input: {
             return { status: "found" as const, dropletId: droplet.id, region: droplet.region, vpcId: maybeVpcId.value };
           }),
         create: (call) => create({ ...call, ...UNBOUND }),
-        createBound: (call) => create({ ...call, ...boundTo(call.id) }),
+        createBound: (call) => create({ ...call, ...boundTo(call.id, Option.some(call.owner)) }),
         get: (call) => get({ ...call, ...UNBOUND, worker: call.id, pool: partsOf(call.parts).pool }),
-        getBound: (call) => get({ ...call, ...boundTo(call.id), pool: call.id }),
+        getBound: (call) => get({ ...call, ...boundTo(call.id, Option.some(call.owner)), pool: call.id }),
         remove: (call) => remove({ ...call, ...UNBOUND, worker: call.id, pool: partsOf(call.parts).pool }),
-        removeBound: (call) => remove({ ...call, ...boundTo(call.id), pool: call.id }),
-        list: ({ token: sealed, ctx, connection, caller, parent }) =>
+        removeBound: (call) => remove({ ...call, ...boundTo(call.id, Option.some(call.owner)), pool: call.id }),
+        list: ({ token: sealed, ctx, connection, organization, parent }) =>
           withApi(function* () {
             const credential = yield* teamOf(sealed);
-            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: parent.pool });
-            yield* sweep({ ctx, credential, organization: caller.organization, maybeScope });
-            const inPool = (yield* run(() => ctx.runQuery(records.inPool, { organization: caller.organization, pool: parent.pool }))).map(workerRecordOf);
+            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization, pool: parent.pool });
+            yield* sweep({ ctx, credential, organization, maybeScope });
+            const inPool = (yield* run(() => ctx.runQuery(records.inPool, { organization, pool: parent.pool }))).map(workerRecordOf);
             const workers: Array<WorkerResource> = [];
             for (const record of inPool) {
               if (record.account !== credential.account || Option.exists(record.maybeConnection, (own) => own !== connection)) continue;
@@ -1004,14 +1170,15 @@ export function digitalOceanSystem(input: {
             }
             return workers;
           }),
-        update: ({ ctx, connection, caller, token, id, parts, changes }) =>
+        update: ({ ctx, connection, organization, reach, token, id, parts, changes }) =>
           withApi(function* () {
             const { pool } = partsOf(parts);
-            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool });
+            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization, pool });
             return yield* updateWorker({
               ctx,
               connection,
-              caller,
+              organization,
+              reach,
               credential: yield* teamOf(token),
               ...UNBOUND,
               worker: id,
@@ -1024,24 +1191,37 @@ export function digitalOceanSystem(input: {
           }),
       },
       filesystem: {
-        createFresh: ({ ctx, connection, caller, token, maybeImmutableIds, id, parts, region, sizeGib }) =>
+        resolve: ({ token: credential, name }) =>
           withApi(function* () {
-            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization: caller.organization, pool: partsOf(parts).pool });
+            const maybeShare = yield* shareOf({ credential, id: name });
+            return Option.match(
+              Option.filter(maybeShare, ({ id }) => id.length > 0 && !id.includes("/")),
+              {
+                onNone: () => ({ status: "not_found" as const }),
+                onSome: (share) => ({ status: "resolved" as const, immutableId: share.id }),
+              },
+            );
+          }),
+        createFresh: ({ ctx, connection, organization, token, id, region, sizeGib }) =>
+          withApi(function* () {
+            const maybeParsed = compute.resourceTypes.filesystem.id.parseId(id);
+            if (Option.isNone(maybeParsed)) return refused("fresh filesystem creation requires a <pool>/<name> filesystem id");
+            const canonicalId = maybeParsed.value.id;
+            const maybeScope = yield* workerScope({ maybeConfigured: input.scopedPool(), organization, pool: maybeParsed.value.reach });
             if (Option.isNone(maybeScope)) return refused("fresh filesystem creation requires the configured worker pool");
-            if (Option.isSome(maybeImmutableIds)) return refused("a new filesystem requires an administer grant which does not pin an existing share");
             if (!(Number.isInteger(sizeGib) && sizeGib >= MIN_SHARE_GIB)) return refused(`a DigitalOcean share is at least ${MIN_SHARE_GIB} GiB`);
             const api = yield* DigitalOceanApi;
             const accessToken = token.accessToken;
             const maybeVpcId = yield* api.defaultVpc({ token: accessToken, region });
             if (Option.isNone(maybeVpcId)) return refused(`${region} has no default VPC network yet, so no share can be made there`);
             // The POST is the uniqueness check. A name match from a list or an ambiguous POST never yields a receipt.
-            const name = shareName(id);
+            const name = shareName(canonicalId);
             const share = yield* api.createShare({ token: accessToken, name, region, sizeGib, vpcIds: [maybeVpcId.value], fresh: true });
             if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(share.id) || share.name !== name || share.region !== region) {
               return refused("DigitalOcean did not return a new share with the requested identity");
             }
             const recorded = yield* run(() =>
-              ctx.runMutation(records.recordFreshShare, { ...receiptFor({ caller, connection, id, shareId: share.id }), region }),
+              ctx.runMutation(records.recordFreshShare, { ...receiptFor({ organization, connection, id: canonicalId, shareId: share.id }), region }),
             );
             if (!recorded) return refused("the returned share already has a creation record");
             return { status: "created" as const, shareId: share.id, region };
@@ -1078,13 +1258,14 @@ export function digitalOceanSystem(input: {
             const share = yield* api.createShare({ token, name, region: spec.region, sizeGib: spec.sizeGib, vpcIds: [maybeVpcId.value], fresh: false });
             return { status: "ready" as const, resource: filesystemOf(share, spec) };
           }),
-        get: ({ token: credential, id, parts }) =>
+        get: ({ token: credential, id, reach }) =>
           withApi(function* () {
-            const maybeShare = yield* shareOf({ credential, id });
-            return Option.match(maybeShare, {
-              onNone: () => ({ status: "missing" as const }),
-              onSome: (share) => ({ status: "found" as const, resource: filesystemOf(share, partsOf(parts)) }),
-            });
+            const found = yield* resolveFilesystemTarget({ credential, id, reach, maybeScopedPool: input.scopedPool() });
+            if (found.status === "missing") return { status: "missing" as const };
+            if (found.status === "refused") {
+              return yield* Effect.fail<SystemFailure>({ _tag: "SystemFailure", maybeCode: Option.none(), message: found.reason });
+            }
+            return { status: "found" as const, resource: filesystemOf(found.share, found.parts) };
           }),
         list: ({ token: credential, parent }) =>
           withApi(function* () {
@@ -1094,23 +1275,23 @@ export function digitalOceanSystem(input: {
               .filter(({ name }) => name.startsWith(prefix))
               .map((share) => filesystemOf(share, { pool: parent.pool, name: share.name.slice(prefix.length) }));
           }),
-        update: ({ token: credential, id, parts, changes }) =>
+        update: ({ token: credential, id, reach, changes }) =>
           withApi(function* () {
             const api = yield* DigitalOceanApi;
-            const maybeShare = yield* shareOf({ credential, id });
-            if (Option.isNone(maybeShare)) return { status: "missing" as const };
-            const share = maybeShare.value;
+            const found = yield* resolveFilesystemTarget({ credential, id, reach, maybeScopedPool: input.scopedPool() });
+            if (found.status !== "found") return found;
+            const { share, parts } = found;
             const maybeSizeGib = Option.filter(Option.fromUndefinedOr(changes.sizeGib), (sizeGib) => sizeGib !== share.sizeGib);
-            if (Option.isNone(maybeSizeGib)) return { status: "ready" as const, resource: filesystemOf(share, partsOf(parts)) };
+            if (Option.isNone(maybeSizeGib)) return { status: "ready" as const, resource: filesystemOf(share, parts) };
             if (maybeSizeGib.value < share.sizeGib) return refused("a DigitalOcean share only grows");
             yield* api.resizeShare({ token: credential.accessToken, id: share.id, region: share.region, sizeGib: maybeSizeGib.value });
             return { status: "inProgress" as const, retryAfterSeconds: 15 };
           }),
-        remove: ({ token: credential, id }) =>
+        remove: ({ token: credential, id, reach }) =>
           withApi(function* () {
-            const maybeShare = yield* shareOf({ credential, id });
-            if (Option.isNone(maybeShare)) return { status: "missing" as const };
-            yield* (yield* DigitalOceanApi).deleteShare({ token: credential.accessToken, id: maybeShare.value.id, region: maybeShare.value.region });
+            const found = yield* resolveFilesystemTarget({ credential, id, reach, maybeScopedPool: input.scopedPool() });
+            if (found.status !== "found") return found;
+            yield* (yield* DigitalOceanApi).deleteShare({ token: credential.accessToken, id: found.share.id, region: found.share.region });
             return { status: "removed" as const };
           }),
       },

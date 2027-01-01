@@ -1798,9 +1798,14 @@ describe("scoped filesystem proof", () => {
   });
 
   test("createFresh refuses an opaque share UUID as id", async () => {
-    expect(
-      await action("filesystems:createFresh", { connection, organization: ORGANIZATION, id: foreignShare.id, region: "nyc2", sizeGib: 50 }),
-    ).toMatchObject({ status: "refused" });
+    const foreignCreate = await action("filesystems:createFresh", {
+      connection,
+      organization: ORGANIZATION,
+      id: foreignShare.id,
+      region: "nyc2",
+      sizeGib: 50,
+    });
+    expect(foreignCreate).toMatchObject({ status: "refused" });
     expect(cloud.writes).toEqual([]);
   });
 
@@ -2472,9 +2477,9 @@ describe("persistent workers and in-place updates", () => {
     expect(droplet.userData).toContain("target=/cache'");
     const scheduled = await t.run((ctx) => ctx.db.system.query("_scheduled_functions").withIndex("by_creation_time").take(256));
     expect(scheduled.filter(({ name }) => name === "records:removeMachine")).toEqual([]);
-    expect(
-      await action("workers:removeBound", { connection, organization: ORGANIZATION, id: "decomp", owner: OWNER, worker: "decomp/warm-mounted" }),
-    ).toEqual({ status: "removed" });
+    expect(await action("workers:removeBound", { connection, organization: ORGANIZATION, id: "decomp", owner: OWNER, worker: "decomp/warm-mounted" })).toEqual({
+      status: "removed",
+    });
     expect(cloud.droplets).toEqual([]);
     expect(cloud.firewalls).toEqual([]);
   });

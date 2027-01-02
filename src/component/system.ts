@@ -348,7 +348,14 @@ function* workerOf(input: {
   };
 }
 
-/** Each filesystem a worker mounts, if the connection reaches it, enables filesystems, and its share is ready; else why not. */
+type ResolvedMount = MountedFilesystem & { readonly share: Share };
+
+interface WorkerMounts {
+  readonly filesystems: ReadonlyArray<ResolvedMount>;
+  readonly maybeVpcId: Option.Option<string>;
+}
+
+/** Resolve authorized mounts and placement together so creation and replacement use the same share data. */
 function* mountedFilesystems(input: {
   readonly ctx: SystemCtx;
   readonly connection: string;
@@ -357,11 +364,11 @@ function* mountedFilesystems(input: {
   readonly token: string;
   readonly filesystems: WorkerSpec["filesystems"];
   readonly maybeScope: Option.Option<WorkerScope>;
-}) {
+}): Effect.fn.Return<WorkerMounts | Refusal, DigitalOceanRequestFailed, DigitalOceanApi> {
   const { ctx, connection, organization, reach, token, filesystems: requestedFilesystems, maybeScope } = input;
   const api = yield* DigitalOceanApi;
-  const filesystems: Array<MountedFilesystem & { readonly share: Share }> = [];
-  if (requestedFilesystems.length === 0) return { filesystems };
+  const filesystems: Array<ResolvedMount> = [];
+  if (requestedFilesystems.length === 0) return { filesystems, maybeVpcId: Option.none() };
   const requestedMounts: Array<{
     readonly id: string;
     readonly pool: string;
@@ -419,7 +426,14 @@ function* mountedFilesystems(input: {
     filesystems.push({ ...maybeMount.value, containerPath: path, readOnly });
   }
   if (new Set(filesystems.map(({ share }) => share.region)).size > 1) return refused("a worker's filesystems must all be in one region");
-  return { filesystems };
+  const maybeVpcId = Option.flatMap(Arr.head(filesystems), ({ share: first }) => {
+    const common = first.vpcIds.filter((id) => id.trim().length > 0 && filesystems.every(({ share }) => share.vpcIds.includes(id)));
+    // Keep DigitalOcean's order for one share, even when mounted at several paths.
+    if (filesystems.some(({ share }) => share.id !== first.id)) common.sort();
+    return Arr.head(common);
+  });
+  if (Option.isNone(maybeVpcId)) return refused("The worker's filesystems have no common VPC. Choose shares that all list the same VPC.");
+  return { filesystems, maybeVpcId };
 }
 
 interface WorkerAccess {
@@ -481,6 +495,10 @@ function* createWorker(
   ) {
     return refused(`workers in ${spec.pool} may mount only filesystems in that pool`);
   }
+  // Validate placement before destructive cleanup, then read the worker after the sweep on retries.
+  const mountRequest = { ctx, connection, organization, reach, token, filesystems: spec.filesystems, maybeScope };
+  const maybePlacement = !bound && spec.filesystems.length > 0 ? Option.some(yield* mountedFilesystems(mountRequest)) : Option.none<WorkerMounts | Refusal>();
+  if (Option.isSome(maybePlacement) && "status" in maybePlacement.value) return maybePlacement.value;
   if (!bound) yield* sweep({ ctx, credential, organization, maybeScope });
   const existing = yield* findWorker({ ...input, worker, creating: true });
   if (existing.status === "refused") return existing;
@@ -500,13 +518,11 @@ function* createWorker(
   });
   if (Option.isSome(maybeContainerRefusal)) return refused(maybeContainerRefusal.value);
 
-  const mounted = yield* mountedFilesystems({ ctx, connection, organization, reach, token, filesystems: spec.filesystems, maybeScope });
+  const mounted = Option.isSome(maybePlacement) ? maybePlacement.value : yield* mountedFilesystems(mountRequest);
   if ("status" in mounted) return mounted;
-  const maybeShare = Option.map(Arr.head(mounted.filesystems), ({ share }) => share);
-  const region = Option.match(maybeShare, { onNone: () => credential.region, onSome: (share) => share.region });
+  const region = Option.match(Arr.head(mounted.filesystems), { onNone: () => credential.region, onSome: ({ share }) => share.region });
   const maybeSize = cheapestSize({ sizes: yield* api.sizes(token), region, cpus: spec.cpus, memoryGib: spec.memoryGib });
   if (Option.isNone(maybeSize)) return refused(`DigitalOcean has no size with ${spec.cpus} CPUs and ${spec.memoryGib} GiB in ${region}`);
-  const maybeVpcId = Option.flatMap(maybeShare, ({ vpcIds }) => Arr.head(vpcIds));
 
   const sealedEnvironment = yield* run(() => sealCredential(maybeConnectionKey, JSON.stringify(spec.environment), environmentBinding(organization, worker)));
   if (typeof sealedEnvironment === "string") return refused("the component's CONNECTION_KEY is not usable");
@@ -575,7 +591,7 @@ function* createWorker(
           ? [WORKER_TAG, maybeMachineScope.value.organizationTag, tag, maybeMachineScope.value.poolTag]
           : [WORKER_TAG, yield* organizationTag(organization), tag],
         userData,
-        maybeVpcId,
+        maybeVpcId: mounted.maybeVpcId,
       });
       return yield* run(() => ctx.runMutation(records.attachMachine, { tag, dropletId: droplet.id }));
     }),
@@ -667,7 +683,6 @@ function* updateWorker(
   const mounted = yield* mountedFilesystems({ ctx, connection, organization, reach, token, filesystems: current.filesystems, maybeScope });
   if ("status" in mounted) return mounted;
   if (mounted.filesystems.some(({ share }) => share.region !== record.region)) return refused("a worker's filesystems must remain in its region");
-  const maybeVpcId = Option.flatMap(Arr.head(mounted.filesystems), ({ share }) => Arr.head(share.vpcIds));
 
   const sealedEnvironment = yield* run(() =>
     sealCredential(maybeConnectionKey, JSON.stringify(nextEnvironment), environmentBinding(record.organization, record.worker)),
@@ -740,7 +755,7 @@ function* updateWorker(
           ? [WORKER_TAG, maybeMachineScope.value.organizationTag, record.tag, maybeMachineScope.value.poolTag]
           : [WORKER_TAG, yield* organizationTag(record.organization), record.tag],
         userData: builtUserData.success,
-        maybeVpcId,
+        maybeVpcId: mounted.maybeVpcId,
       });
     }),
     Effect.result,

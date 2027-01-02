@@ -159,7 +159,7 @@ describe("the network a step's kind allows", () => {
       "tcp:53:0.0.0.0/0,::/0",
       "tcp:2049:10.1.1.1/32",
     ]);
-    expect(dockerNetwork({ kind: "none" })).toEqual({ setup: [], runArguments: ["--network", "none"] });
+    expect(dockerNetwork({ kind: "none" })).toEqual({ setup: ["iptables -I DOCKER-USER -d 169.254.0.0/16 -j DROP"], runArguments: ["--network", "none"] });
   });
 
   test("addresses: the container's own bridge drops everything but those blocks on those ports, and replies", () => {
@@ -176,8 +176,28 @@ describe("the network a step's kind allows", () => {
     { name: "an option", policy: { kind: "addresses", addresses: ["-j ACCEPT"] } },
     { name: "no addresses", policy: { kind: "addresses", addresses: [] } },
     { name: "port 0", policy: { kind: "addresses", addresses: ["10.0.0.0/8"], ports: [0] } },
+    { name: "the metadata address", policy: { kind: "addresses", addresses: ["10.0.0.0/8", "169.254.169.254"] } },
+    { name: "a link-local block", policy: { kind: "addresses", addresses: ["169.254.169.0/24"] } },
+    { name: "all of link-local", policy: { kind: "addresses", addresses: ["169.254.0.0/16"] } },
+    { name: "an IPv6 link-local address", policy: { kind: "addresses", addresses: ["FE80::1"] } },
+    { name: "an IPv6 link-local block", policy: { kind: "addresses", addresses: ["febf::/64"] } },
   ])("refuses $name", ({ policy }) => {
     expect(Option.isSome(refusalOfPolicy(policy))).toBe(true);
+  });
+
+  test("names the link-local address it refuses", () => {
+    expect(refusalOfPolicy({ kind: "addresses", addresses: ["169.254.169.254/32"] })).toEqual(
+      Option.some('"169.254.169.254/32" is link-local, which no container may reach'),
+    );
+  });
+
+  test.each<{ name: string; addresses: Array<string> }>([
+    { name: "a wider block that holds link-local", addresses: ["0.0.0.0/0", "::/0"] },
+    { name: "a block beside link-local", addresses: ["169.255.0.0/16", "169.253.255.255"] },
+    { name: "a /15 that starts at link-local", addresses: ["169.254.0.0/15"] },
+    { name: "an IPv6 address beside link-local", addresses: ["fec0::1", "fe8::1"] },
+  ])("accepts $name, since not all of it is link-local", ({ addresses }) => {
+    expect(refusalOfPolicy({ kind: "addresses", addresses })).toEqual(Option.none());
   });
 });
 

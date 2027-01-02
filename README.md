@@ -178,8 +178,8 @@ the pool and a `mount` grant pinned to the returned share ID.
 
 1. `workers:create` checks the spec first. It needs the image reference, environment names and values an env file can
    carry, an optional timeout of 1 second to 24 hours (omit `timeoutSeconds` for a persistent warm VM with no deadline),
-   a network policy of addresses (never domains), and for each filesystem a `mount` grant and a ready share. These
-   checks run before provisioning.
+   a network policy of addresses (never domains, and never link-local addresses), and for each filesystem a `mount`
+   grant and a ready share. These checks run before provisioning.
 2. It seals the worker's environment with `CONNECTION_KEY` (so environment values are never stored in plaintext) and
    writes the worker's record: its tag (`jive-worker-<random>`), its creator, its saved launch config, its optional
    deadline and the sha256 of a one-time report secret. Only the hash is kept. When `timeoutSeconds` is set, the record
@@ -192,8 +192,10 @@ the pool and a `mount` grant pinned to the returned share ID.
 5. The droplet's boot script (`src/component/bootScript.ts`) pulls the image, mounts each share as a Docker NFS volume
    with its requested read-only or read-write mode, sets the container's network (`--network none` for `none`; a bridge
    whose forwarded traffic `DOCKER-USER` drops except allowed blocks/ports for `addresses`; Docker's default for
-   `internet`), and runs the container—persistently when `timeoutSeconds` is omitted, or under `timeout` at the deadline
-   when set.
+   `internet`), and for every kind drops all forwarded traffic to link-local IPv4 (169.254.0.0/16, where DigitalOcean
+   serves the droplet's metadata) as the first rule of `DOCKER-USER`, above every accept. It fails the machine, without
+   running the container, if any of that can't be set. It then runs the container—persistently when `timeoutSeconds` is
+   omitted, or under `timeout` at the deadline when set.
 6. `workers:update` (requiring `administer` on the worker ID) rolls an active worker to a new `image`, `command` or
    `environment` in place. It validates the new container config, re-checks `mount` grants and pinned share IDs for any
    mounted filesystems, rotates the one-time report secret (invalidating the old droplet's secret), replaces the droplet

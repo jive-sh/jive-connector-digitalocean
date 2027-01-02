@@ -152,8 +152,12 @@ Read-only mode applies to that mount. A holder with `mount` can still request a 
 DigitalOcean [offers writable access points only](https://docs.digitalocean.com/products/nfs/details/limits/).
 The connector uses the existing [NFS API scopes](https://docs.digitalocean.com/reference/api/scopes/) in either mode.
 
-Choose active shares in one region, all reachable from the first share's first VPC. The worker uses that VPC
-and the host and export path DigitalOcean returns for each share. [NFS client support](https://docs.digitalocean.com/products/nfs/how-to/mount/)
+Choose active shares in one region with at least one virtual private cloud (VPC) in common. For one share,
+the connector uses its first VPC. For several shares, it uses the lexicographically smallest VPC ID that
+appears on every share, regardless of mount order. The connector checks again before replacing a droplet.
+If no VPC is common to all shares, it refuses the request and leaves any running worker intact.
+
+The worker uses the host and export path DigitalOcean returns for each share. [NFS client support](https://docs.digitalocean.com/products/nfs/how-to/mount/)
 and TCP port 2049 are required for NFSv4.1.
 
 ### Scoped filesystem proof
@@ -361,7 +365,8 @@ The GitHub Actions audit runs the tests. The component tests use Convex in memor
 They compare migrated records, retry active workers, and check bound access and provider cleanup after a grant
 moves to another connection on the same team. They also cover removal during creation, interrupted starts,
 stalled cleanup requests, scheduled retries after grant removal and both create APIs refusing a same-name
-replacement for a pinned share. On the Ubuntu runner,
+replacement for a pinned share. The tests check VPC selection on creation and update in both mount orders.
+They also check that a failed placement leaves the running worker and its report secret intact. On the Ubuntu runner,
 Docker registers the generated NFS driver options without connecting to the fake host. Two worker containers
 then use one local Docker volume. The first writes a file with the default mount. The second reads it and
 must get a read-only filesystem error on write.

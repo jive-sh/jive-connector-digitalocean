@@ -2402,6 +2402,115 @@ describe("persistent workers and in-place updates", () => {
     action("workers:create", { connection, organization, spec: { ...PERSISTENT_SPEC, ...spec } });
   const update = (id: string, changes: Args, organization = ORGANIZATION) => action("workers:update", { connection, organization, id, changes });
 
+  describe("worker VPC placement", () => {
+    const cache = { filesystem: MOUNT_ID, path: "/cache", immutableId: share.id };
+    const source = { filesystem: "decomp/sources", path: "/src", readOnly: true, immutableId: "nfs-ro" };
+    const sources = { ...share, id: source.immutableId, name: "jive-decomp-sources", mountPath: "/123456/sources" };
+    const nextImage = "ghcr.io/open-empires/gate-compile:2.0.0";
+    const id = `${SPEC.pool}/${SPEC.name}`;
+    const refusal = { status: "refused", reason: expect.stringContaining("no common VPC") };
+
+    test.each([
+      { order: "cache first", filesystems: [cache, source] },
+      { order: "sources first", filesystems: [source, cache] },
+    ])("creation and replacement choose a common VPC with $order", async ({ filesystems }) => {
+      cloud.shares.push({ ...share, vpcIds: ["vpc-cache", "vpc-b"] }, { ...sources, vpcIds: ["vpc-b", "vpc-src"] });
+      expect(await createPersistent({ filesystems })).toMatchObject({ status: "ready" });
+      const original = first(cloud.droplets);
+      expect(original.maybeVpcId).toEqual(Option.some("vpc-b"));
+
+      // Both shares now allow two other VPCs in opposite orders. Recompute from the current share lists.
+      first(cloud.shares).vpcIds = ["vpc-z", "vpc-a"];
+      last(cloud.shares).vpcIds = ["vpc-a", "vpc-z"];
+      expect(await update(id, { image: nextImage })).toMatchObject({ status: "ready" });
+      expect(cloud.droplets).toHaveLength(1);
+      const replacement = first(cloud.droplets);
+      expect(replacement.id).not.toBe(original.id);
+      expect(replacement.maybeVpcId).toEqual(Option.some("vpc-a"));
+      expect(replacement.userData).toContain("target=/src,readonly,volume-nocopy");
+      expect(replacement.userData).toContain("target=/cache'");
+
+      first(cloud.shares).vpcIds = ["vpc-cache", "vpc-z"];
+      last(cloud.shares).vpcIds = ["vpc-src", "vpc-z"];
+      expect(await update(id, { image: SPEC.image })).toMatchObject({ status: "ready" });
+      expect(first(cloud.droplets).maybeVpcId).toEqual(Option.some("vpc-z"));
+    });
+
+    test.each([
+      { name: "one share", filesystems: [cache], region: "nyc2", maybeVpcId: Option.some("vpc-z") },
+      { name: "one share mounted twice", filesystems: [cache, { ...cache, path: "/other" }], region: "nyc2", maybeVpcId: Option.some("vpc-z") },
+      { name: "no mounts", filesystems: [], region: "atl1", maybeVpcId: Option.none<string>() },
+    ])("creation and replacement preserve placement for $name", async ({ filesystems, region, maybeVpcId }) => {
+      cloud.shares.push({ ...share, region: "nyc2", vpcIds: ["vpc-z", "vpc-a"] });
+      expect(await createPersistent({ filesystems })).toMatchObject({ status: "ready" });
+      const original = first(cloud.droplets);
+      expect(original.region).toBe(region);
+      expect(original.maybeVpcId).toEqual(maybeVpcId);
+      expect(await update(id, { image: nextImage })).toMatchObject({ status: "ready" });
+      const replacement = first(cloud.droplets);
+      expect(replacement.id).not.toBe(original.id);
+      expect(replacement.region).toBe(region);
+      expect(replacement.maybeVpcId).toEqual(maybeVpcId);
+    });
+
+    test("a retry with compatible mounts sees the expired worker after cleanup", async () => {
+      cloud.shares.push({ ...share }, { ...sources });
+      const filesystems = [cache, source];
+      expect(await create({ filesystems })).toMatchObject({ status: "ready", resource: { machines: 1 } });
+      const worker = first(await workers());
+      await t.run((ctx) => ctx.db.patch(worker._id, { deadline: Date.now() - 120_000 }));
+      expect(await create({ filesystems })).toMatchObject({ status: "ready", resource: { state: "timedOut", machines: 0 } });
+      expect(cloud.droplets).toEqual([]);
+    });
+
+    test("disjoint shares prevent creation before even an expired sibling can be swept", async () => {
+      expect(await create({ name: "sibling" })).toMatchObject({ status: "ready" });
+      const sibling = first(await workers());
+      await t.run((ctx) => ctx.db.patch(sibling._id, { deadline: Date.now() - 120_000 }));
+      const before = await workers();
+      cloud.shares.push({ ...share }, { ...sources, vpcIds: ["vpc-src"] });
+      cloud.writes = [];
+      const filesystems = [cache, source];
+      expect(await createPersistent({ filesystems })).toMatchObject(refusal);
+      const spec = { ...PERSISTENT_SPEC, filesystems };
+      const bound = { connection, organization: ORGANIZATION, id: SPEC.pool, owner: OWNER, spec };
+      expect(await action("workers:createBound", bound)).toMatchObject(refusal);
+      expect(cloud.writes).toEqual([]);
+      expect(await workers()).toEqual(before);
+    });
+
+    test("pairwise overlap cannot place a worker on three shares or replace its running droplet", async () => {
+      const data = { filesystem: "decomp/data", path: "/data", immutableId: "nfs-data" };
+      const filesystems = [cache, source, data];
+      cloud.shares.push(
+        { ...share, vpcIds: ["vpc-a", "vpc-b"] },
+        { ...sources, vpcIds: ["vpc-a", "vpc-c"] },
+        { ...share, id: data.immutableId, name: "jive-decomp-data", mountPath: "/123456/data", vpcIds: ["vpc-b", "vpc-c"] },
+      );
+      expect(await createPersistent({ filesystems })).toMatchObject(refusal);
+      expect(cloud.writes).toEqual([]);
+      expect(await workers()).toEqual([]);
+
+      last(cloud.shares).vpcIds = ["vpc-a"];
+      expect(await createPersistent({ filesystems })).toMatchObject({ status: "ready" });
+      const original = first(cloud.droplets);
+      original.status = "active";
+      expect(await get(id)).toMatchObject({ resource: { state: "running", machines: 1 } });
+      const before = await workers();
+      const originalReport = reportOf(original);
+      cloud.writes = [];
+      for (const { vpcIds } of [{ vpcIds: ["vpc-b", "vpc-c"] }, { vpcIds: ["vpc-d"] }, { vpcIds: [] }]) {
+        last(cloud.shares).vpcIds = vpcIds;
+        expect(await update(id, { image: nextImage })).toMatchObject(refusal);
+      }
+      expect(cloud.writes).toEqual([]);
+      expect(cloud.droplets).toEqual([original]);
+      expect(await workers()).toEqual(before);
+      expect(await report(originalReport)).toEqual({ status: "accepted" });
+      await t.finishAllScheduledFunctions(() => {});
+    });
+  });
+
   test("omitting timeoutSeconds starts a persistent droplet with no deadline, no scheduled timeout removal, and keeps it alive across sweeps", async () => {
     const answer = await createPersistent({ name: "warm-1", environment: { SECRET_TOKEN: "top-secret-value" } });
     expect(answer).toMatchObject({
